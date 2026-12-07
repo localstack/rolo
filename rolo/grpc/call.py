@@ -13,6 +13,7 @@ from .protocol import (
     compress,
     encode_message,
     encode_metadata,
+    percent_decode,
     status_trailers,
 )
 from .status import StatusCode
@@ -42,14 +43,8 @@ class GrpcCall:
     """The initial metadata to send. It is sent with the response headers, before the first message or the status,
     so handlers can add to it until then."""
 
-    code: StatusCode | None
-    """The status the call was finished with, or ``None`` if it was not finished (yet)."""
-
-    details: str | None
-    """The status message the call was finished with."""
-
     trailing_metadata: Metadata | None
-    """The trailing metadata the call was finished with."""
+    """The trailing metadata the call was finished with through ``finish``."""
 
     max_receive_message_length: int
     """The maximum size of a received message, before and after decompression. A larger message ends the call with
@@ -62,8 +57,6 @@ class GrpcCall:
     ):
         self.stream = stream
         self.initial_metadata = []
-        self.code = None
-        self.details = None
         self.trailing_metadata = None
         self.max_receive_message_length = max_receive_message_length
         self._compression: str | None = None
@@ -75,6 +68,32 @@ class GrpcCall:
         """Iterates over the received messages until the client ends the request."""
         while (message := self.receive()) is not None:
             yield message
+
+    @property
+    def code(self) -> StatusCode | None:
+        """
+        The status the call ended with, as sent to the client, or ``None`` if no status was sent (yet), like when
+        the call was cancelled or reset. This also works for calls that were forwarded through ``stream``.
+        """
+        value = self._status_header(b"grpc-status")
+        if value is None:
+            return None
+        try:
+            return StatusCode(int(value))
+        except ValueError:
+            return StatusCode.UNKNOWN
+
+    @property
+    def details(self) -> str | None:
+        """The status message the call ended with, as sent to the client."""
+        value = self._status_header(b"grpc-message")
+        return None if value is None else percent_decode(value)
+
+    def _status_header(self, name: bytes) -> bytes | None:
+        for key, value in self.stream.response_trailers or ():
+            if key == name:
+                return value
+        return None
 
     @property
     def done(self) -> bool:
@@ -222,8 +241,6 @@ class GrpcCall:
                     self._send_headers()
                 else:
                     trailers_only = True
-            self.code = code
-            self.details = details
             self.trailing_metadata = trailing_metadata
             self.stream.send_trailers(
                 status_trailers(code, details, encoded_metadata, trailers_only=trailers_only)

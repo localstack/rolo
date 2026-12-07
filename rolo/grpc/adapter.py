@@ -46,6 +46,22 @@ class GrpcStreamAdapter:
         raise NotImplementedError
 
     @property
+    def response_headers(self) -> RawHeaders | None:
+        """The response headers as sent, or ``None`` if none were sent."""
+        raise NotImplementedError
+
+    @property
+    def response_trailers(self) -> RawHeaders | None:
+        """The trailers as sent (the whole response for a Trailers-Only response), or ``None`` if none were
+        sent."""
+        raise NotImplementedError
+
+    @property
+    def reset_code(self) -> int | None:
+        """The error code of the ``RST_STREAM`` that ended the stream, sent by either side, or ``None``."""
+        raise NotImplementedError
+
+    @property
     def done(self) -> bool:
         """Whether the call has ended: the trailers were sent, the stream was reset by either side, the connection was
         lost, or the deadline expired. Nothing can be sent anymore."""

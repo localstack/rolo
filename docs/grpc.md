@@ -94,7 +94,38 @@ Use either the call or the stream for a call, not both.
 The server enforces the deadline of a call: when it expires, the client gets a `DEADLINE_EXCEEDED` status.
 A proxy that leaves the deadline to the upstream server sets `request.grpc_stream.enforce_deadline = False`.
 
+## Proxying
+
+`rolo.serving.twisted_grpc_proxy.GrpcStreamProxy` forwards gRPC calls to an upstream server over cleartext HTTP/2,
+at the HTTP/2 stream level:
+
+```python
+from rolo import route
+from rolo.grpc import GrpcRequest
+from rolo.serving.twisted_grpc_proxy import GrpcStreamProxy
+
+proxy = GrpcStreamProxy("http://127.0.0.1:50051")
+
+
+@route("/<path:path>", methods=["GRPC"])
+def forward(request: GrpcRequest, path: str):
+    proxy.forward(request)
+```
+
+The proxy doesn't terminate gRPC: request headers (including `:authority` and `grpc-timeout`), response headers,
+data and trailers go through exactly as they were sent, and a stream reset on either side resets the other one.
+Flow control is coupled end to end, and there are no message size limits.
+`forward` hands the call over to the proxy and returns right away: the call is then forwarded on the reactor thread,
+so it holds no worker thread, however long it lives.
+`request.call.add_done_callback` tells how the call ended, with the upstream's status in `call.code` and
+`call.details`.
+
+The proxy keeps a pool of connections to the upstream, and respects the number of concurrent streams the upstream
+allows on a connection.
+When the upstream can't be reached, the client gets an `UNAVAILABLE` status.
+
 ## Threads
 
-Each gRPC call runs in a thread of the reactor's threadpool for its whole lifetime, like websockets do.
+Each gRPC call runs in a thread of the reactor's threadpool for its whole lifetime, like websockets do, unless it is
+handed over to a `GrpcStreamProxy`.
 Long-lived streaming calls therefore count against the size of the threadpool.

@@ -245,10 +245,10 @@ class GrpcH2Connection(H2Connection):
             return self._isSecure()
 
 
-_END_OF_REQUEST = object()
+END_OF_REQUEST = object()
 """Queued for the handler when the client ended the request."""
 
-_STREAM_CLOSED = object()
+STREAM_CLOSED = object()
 """Queued for the handler when the call ended, so a blocked ``receive`` wakes up."""
 
 
@@ -269,7 +269,7 @@ class GrpcStream:
     headers: RawHeaders
     """The request headers as received, pseudo-headers included."""
     inbound: Queue
-    """Data chunks with their flow-controlled length, and the ``_END_OF_REQUEST`` and ``_STREAM_CLOSED`` markers, for
+    """Data chunks with their flow-controlled length, and the ``END_OF_REQUEST`` and ``STREAM_CLOSED`` markers, for
     the handler thread."""
     headersSent: bool
     ended: bool
@@ -281,6 +281,12 @@ class GrpcStream:
     """Set to ``CANCELLED`` or ``DEADLINE_EXCEEDED`` if the call ended before the handler ended it."""
     resetCode: int | None
     """The error code of the client's ``RST_STREAM``, if it sent one."""
+    localResetCode: int | None
+    """The error code of the server's ``RST_STREAM``, if it reset the stream."""
+    responseHeaders: RawHeaders | None
+    """The response headers as sent."""
+    responseTrailers: RawHeaders | None
+    """The trailers as sent, or the whole response if it was a Trailers-Only response."""
     requestEnded: bool
     deadline: float | None
     enforceDeadline: bool
@@ -294,6 +300,9 @@ class GrpcStream:
         self.closed = False
         self.cancelCode = None
         self.resetCode = None
+        self.localResetCode = None
+        self.responseHeaders = None
+        self.responseTrailers = None
         self.requestEnded = False
         self.deadline = None
         self.enforceDeadline = True
@@ -305,6 +314,7 @@ class GrpcStream:
         self._unacknowledgedBytes = 0
         self._doneCallbacks: list[t.Callable[[], None]] | None = []
         self._closedMarkerQueued = False
+        self._consumer: t.Callable[[t.Any], None] | None = None
 
     def dispatch(self, listener: GrpcListener, threadpool):
         """Arms the deadline timer, and calls the listener in the threadpool."""
@@ -399,7 +409,7 @@ class GrpcStream:
         self.requestEnded = True
         if self.ended or self.closed:
             return
-        self._deliver(_END_OF_REQUEST)
+        self._deliver(END_OF_REQUEST)
 
     def connectionLost(self, reason: Failure):
         # the connection calls ``streamDone`` right after, through ``_requestDone``
@@ -431,8 +441,28 @@ class GrpcStream:
     # inbound
 
     def _deliver(self, item):
-        """Hands inbound data and markers to the handler. A reactor-level consumer can replace this."""
-        self.inbound.put(item)
+        """Hands inbound data and markers to the handler thread, or to the reactor-level consumer."""
+        if self._consumer is not None:
+            self._consumer(item)
+        else:
+            self.inbound.put(item)
+
+    def takeOver(self, consumer: t.Callable[[t.Any], None]):
+        """
+        Hands the inbound side of the stream to a consumer on the reactor thread, instead of the handler thread. The
+        consumer receives what was queued for the handler so far, and from then on every ``(data,
+        flowControlledLength)`` chunk, and the ``END_OF_REQUEST`` and ``STREAM_CLOSED`` markers. It opens the
+        stream's flow-control window itself, with ``dataConsumed``.
+
+        :param consumer: the consumer
+        """
+        self._consumer = consumer
+        while True:
+            try:
+                item = self.inbound.get_nowait()
+            except Empty:
+                break
+            consumer(item)
 
     def dataConsumed(self, length: int):
         """Opens the stream's flow-control window once the handler consumed data, see
@@ -471,6 +501,7 @@ class GrpcStream:
         except h2.exceptions.StreamClosedError as e:
             raise CallCancelledError(StatusCode.CANCELLED, "Stream closed") from e
         self.headersSent = True
+        self.responseHeaders = headers
         self._conn._tryToWriteControlData()
 
     def writeData(self, data: bytes) -> Deferred:
@@ -510,14 +541,26 @@ class GrpcStream:
         if self._pendingWrite is not None:
             raise ValueError("data is still being sent")
         self.ended = True
+        self.responseTrailers = trailers
         self._cancelDeadline()
         self._conn.endRequestWithTrailers(self.streamID, trailers)
+        self._wakeUp()
+
+    def endStream(self):
+        """Ends the stream without trailers, with an empty DATA frame, once all data queued before was sent."""
+        self._checkSendable()
+        if self._pendingWrite is not None:
+            raise ValueError("data is still being sent")
+        self.ended = True
+        self._cancelDeadline()
+        self._conn.endRequest(self.streamID)
         self._wakeUp()
 
     def reset(self, errorCode: int):
         if self.ended or self.closed or self.cancelCode is not None:
             return
         self.ended = True
+        self.localResetCode = errorCode
         self._cancelDeadline()
         self._conn.abortRequest(self.streamID, errorCode)
         self._wakeUp()
@@ -532,6 +575,7 @@ class GrpcStream:
         self.ended = True
         if self._pendingWrite is not None or self._conn._outboundStreamQueues.get(self.streamID):
             # the status would have to wait for the queued data, which a client that stopped reading never takes
+            self.localResetCode = ErrorCodes.CANCEL
             self._conn.abortRequest(self.streamID, ErrorCodes.CANCEL)
         else:
             trailers = status_trailers(
@@ -539,6 +583,7 @@ class GrpcStream:
                 "Deadline Exceeded",
                 trailers_only=not self.headersSent,
             )
+            self.responseTrailers = trailers
             self._conn.endRequestWithTrailers(self.streamID, trailers)
         self._wakeUp()
 
@@ -569,7 +614,7 @@ class GrpcStream:
                 d.errback(ValueError("the call has already ended"))
         if not self._closedMarkerQueued:
             self._closedMarkerQueued = True
-            self._deliver(_STREAM_CLOSED)
+            self._deliver(STREAM_CLOSED)
 
     def addDoneCallback(self, fn: t.Callable[[], None]):
         if self._doneCallbacks is None:
@@ -609,6 +654,8 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
         self._stream = stream
         self._reactor = stream._reactor
         self._requestEnded = False
+        self.received = False
+        """Whether the handler received anything from the stream."""
 
     @property
     def headers(self) -> RawHeaders:
@@ -630,6 +677,19 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
     @property
     def cancelled(self) -> bool:
         return self._stream.cancelCode is not None
+
+    @property
+    def response_headers(self) -> RawHeaders | None:
+        return self._stream.responseHeaders
+
+    @property
+    def response_trailers(self) -> RawHeaders | None:
+        return self._stream.responseTrailers
+
+    @property
+    def reset_code(self) -> int | None:
+        stream = self._stream
+        return stream.resetCode if stream.resetCode is not None else stream.localResetCode
 
     @property
     def enforce_deadline(self) -> bool:
@@ -705,15 +765,16 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
         if self._requestEnded:
             return None
 
+        self.received = True
         try:
             item = stream.inbound.get(timeout=timeout)
         except Empty as e:
             raise TimeoutError(f"no data received from the gRPC client within {timeout}s") from e
 
-        if item is _END_OF_REQUEST:
+        if item is END_OF_REQUEST:
             self._requestEnded = True
             return None
-        if item is _STREAM_CLOSED:
+        if item is STREAM_CLOSED:
             # keep the marker for the next call
             stream.inbound.put(item)
             if stream.cancelCode is not None:

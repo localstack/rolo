@@ -1,0 +1,599 @@
+"""
+Forwards gRPC calls served through ``rolo.serving.twisted_grpc`` to an upstream gRPC server, at the HTTP/2 stream level.
+The proxy doesn't terminate gRPC: headers, data and trailers go through verbatim in both directions, and so do
+stream resets. Everything runs on the reactor thread, so a forwarded call holds no worker thread, however long it
+lives.
+"""
+
+import logging
+from collections import deque
+from urllib.parse import urlsplit
+
+import h2.config
+import h2.connection
+import h2.events
+import h2.exceptions
+import h2.settings
+from twisted.internet.endpoints import HostnameEndpoint, connectProtocol
+from twisted.internet.interfaces import ITCPTransport
+from twisted.internet.protocol import Protocol
+from twisted.python.failure import Failure
+
+from rolo.grpc.errors import CallCancelledError
+from rolo.grpc.protocol import RawHeaders, status_trailers, validate_headers
+from rolo.grpc.request import GrpcRequest
+from rolo.grpc.status import StatusCode
+
+from .twisted_grpc import (
+    END_OF_REQUEST,
+    STREAM_CLOSED,
+    ErrorCodes,
+    GrpcStream,
+    TwistedGrpcStreamAdapter,
+)
+
+LOG = logging.getLogger(__name__)
+
+
+class GrpcStreamProxy:
+    """
+    Forwards gRPC calls to one upstream server over cleartext HTTP/2 (h2c), with a pool of connections. Example::
+
+        proxy = GrpcStreamProxy("http://127.0.0.1:50051")
+
+        @route("/<path:path>", methods=["GRPC"])
+        def forward(request: GrpcRequest, path: str):
+            proxy.forward(request)
+
+    The request headers, including ``:authority`` and ``grpc-timeout``, reach the upstream exactly as the client sent
+    them, and the upstream's response headers, data and trailers reach the client exactly as the upstream sent them.
+    A stream reset on either side resets the other one. Flow control is coupled end to end: the proxy opens a
+    flow-control window only once the other side took the data, and has no message size limits. When the upstream
+    can't be reached, the client gets an ``UNAVAILABLE`` status; when the connection to the upstream is lost during
+    a call, the client gets an ``UNAVAILABLE`` status if the upstream hadn't sent its response headers yet, and the
+    stream is reset with ``CANCEL`` otherwise.
+
+    A connection carries as many concurrent calls as the upstream allows with ``SETTINGS_MAX_CONCURRENT_STREAMS``,
+    the proxy opens more connections as needed.
+    """
+
+    def __init__(self, upstream: str, reactor=None, connect_timeout: float = 10):
+        """
+        :param upstream: the URL of the upstream server, like ``http://127.0.0.1:50051``
+        :param reactor: the reactor, by default the global one
+        :param connect_timeout: the seconds to wait for a connection to the upstream to be established
+        """
+        url = urlsplit(upstream)
+        if url.scheme != "http" or not url.hostname:
+            raise ValueError(f"unsupported upstream {upstream!r}, expected http://<host>:<port>")
+        if reactor is None:
+            from twisted.internet import reactor
+        self._reactor = reactor
+        self._pool = _UpstreamPool(url.hostname, url.port or 80, reactor, connect_timeout)
+
+    def forward(self, request: GrpcRequest):
+        """
+        Hands the call over to the proxy, which forwards it to the upstream from then on, and returns right away.
+        The call has to be forwarded before anything was received from, or sent to, the client. The proxy leaves the
+        deadline to the client and the upstream (``enforce_deadline`` is set to ``False``), and marks the stream as
+        handed off, so ``Gateway.accept_grpc`` leaves the call alone after the endpoint returns. Use
+        ``request.call.add_done_callback`` to learn how the call ended: ``call.code`` and ``call.details`` are the
+        upstream's status, and ``call.stream.reset_code`` is set if a stream reset ended the call.
+
+        :param request: the gRPC request, served through ``rolo.serving.twisted``
+        :raises CallCancelledError: if the call was cancelled already
+        """
+        adapter = request.grpc_stream
+        if not isinstance(adapter, TwistedGrpcStreamAdapter):
+            raise TypeError("GrpcStreamProxy can only forward calls served through twisted")
+        if adapter.handed_off:
+            raise ValueError("the call was handed off already")
+        if adapter.received or adapter.headers_sent:
+            raise ValueError("the call has to be forwarded before anything was received or sent")
+        if adapter.cancelled:
+            raise adapter._stream.cancelledError()
+        adapter.enforce_deadline = False
+        adapter.handed_off = True
+        adapter._callFromThread(self._start, adapter._stream)
+
+    def _start(self, stream: GrpcStream):
+        if stream.closed or stream.ended or stream.cancelCode is not None:
+            return
+        _ForwardedCall(self._pool, stream).start()
+
+    def close(self):
+        """Closes the connections to the upstream. Calls that are still being forwarded are reset."""
+        if self._reactor.running:
+            self._reactor.callFromThread(self._pool.close)
+        else:
+            self._pool.close()
+
+
+class _ForwardedCall:
+    """
+    Couples the stream of a call from the client (downstream) with a stream to the upstream, on the reactor thread.
+    """
+
+    def __init__(self, pool: "_UpstreamPool", downstream: GrpcStream):
+        self.pool = pool
+        self.downstream = downstream
+        self.requestHeaders = list(downstream.headers)
+        self.upstream: _UpstreamConnection | None = None
+        self.streamID: int | None = None
+        self.cancelled = False
+        """Whether the client cancelled the call, or went away."""
+        self._requestEnded = False
+        """Whether END_STREAM was sent to the upstream."""
+        self._responseEnded = False
+        """Whether the upstream ended its response."""
+        self._upstreamClosed = False
+        """Whether nothing can be sent to the upstream anymore."""
+        self._responseForwarded = False
+        """Whether the end of the response (trailers, end of stream, reset or failure) is queued for the client."""
+        self._toUpstream: deque = deque()
+        self._toDownstream: deque = deque()
+        self._writing = False
+        self._flushingDownstream = False
+        self._unacknowledgedBytes = 0
+
+    def start(self):
+        self.downstream.takeOver(self.downstreamReceived)
+        if not self.cancelled:
+            self.pool.acquire(self)
+
+    # client -> upstream
+
+    def downstreamReceived(self, item):
+        if item is STREAM_CLOSED:
+            self._downstreamClosed()
+            return
+        if self._upstreamClosed:
+            # the upstream ended the call, the rest of the request goes nowhere
+            if item is not END_OF_REQUEST:
+                self.downstream.dataConsumed(item[1])
+            return
+        if item is END_OF_REQUEST:
+            self._toUpstream.append(END_OF_REQUEST)
+        else:
+            data, flowControlledLength = item
+            self._toUpstream.append([data, flowControlledLength, 0])
+        self._flushToUpstream()
+
+    def _downstreamClosed(self):
+        if self.downstream.cancelCode is None:
+            # the proxy ended the call towards the client. if the client hadn't ended the request, the server told it
+            # to stop sending, so the request to the upstream has to be ended as well
+            if self.upstream is not None and not self._upstreamClosed and not self._requestEnded:
+                self._upstreamClosed = True
+                errorCode = ErrorCodes.NO_ERROR if self._responseEnded else ErrorCodes.CANCEL
+                self.upstream.resetStream(self.streamID, errorCode)
+            return
+        # the client reset the stream, or the connection to the client was lost
+        self.cancelled = True
+        self._toUpstream.clear()
+        self._toDownstream.clear()
+        if self.upstream is not None and not self._upstreamClosed:
+            self._upstreamClosed = True
+            self.upstream.resetStream(self.streamID, ErrorCodes.CANCEL)
+
+    def upstreamReady(self, connection: "_UpstreamConnection"):
+        """Called by the pool with a connection that has room for the call."""
+        if self.cancelled:
+            return
+        try:
+            self.streamID = connection.openStream(self)
+        except h2.exceptions.ProtocolError as e:
+            LOG.warning("could not forward gRPC call to the upstream: %s", e)
+            self.upstreamFailed(f"Could not forward the call to the upstream: {e}")
+            return
+        self.upstream = connection
+        self._flushToUpstream()
+
+    def upstreamWindowUpdated(self):
+        self._flushToUpstream()
+
+    def _flushToUpstream(self):
+        if self.upstream is None or self._upstreamClosed:
+            return
+        try:
+            while self._toUpstream and self._sendToUpstream(self._toUpstream[0]):
+                pass
+        except h2.exceptions.StreamClosedError:
+            # the upstream closed the stream, its reset event follows
+            self._upstreamClosed = True
+            for item in self._toUpstream:
+                if item is not END_OF_REQUEST:
+                    self.downstream.dataConsumed(item[1])
+            self._toUpstream.clear()
+        self.upstream.flush()
+
+    def _sendToUpstream(self, item) -> bool:
+        """Sends as much of the first queued item as the upstream's window allows, returns whether to go on."""
+        conn = self.upstream.conn
+        if item is END_OF_REQUEST:
+            self._toUpstream.popleft()
+            conn.end_stream(self.streamID)
+            self._requestEnded = True
+            if self._responseEnded:
+                self._upstreamClosed = True
+                self.upstream.callFinished(self.streamID)
+            return False
+
+        data, flowControlledLength, offset = item
+        if offset < len(data):
+            window = min(
+                conn.local_flow_control_window(self.streamID), conn.max_outbound_frame_size
+            )
+            if window <= 0:
+                return False
+            end = min(len(data), offset + window)
+            conn.send_data(self.streamID, data[offset:end])
+            item[2] = offset = end
+        if offset == len(data):
+            self._toUpstream.popleft()
+            # the upstream took the data, so the client may send more
+            self.downstream.dataConsumed(flowControlledLength)
+        return True
+
+    # upstream -> client
+
+    def upstreamHeaders(self, headers: RawHeaders, trailersOnly: bool):
+        if trailersOnly:
+            self._responseForwarded = True
+            self._toDownstream.append(("trailers", headers))
+        else:
+            self._toDownstream.append(("headers", headers))
+        self._flushToDownstream()
+
+    def upstreamData(self, data: bytes, flowControlledLength: int):
+        self._toDownstream.append(("data", data, flowControlledLength))
+        self._flushToDownstream()
+
+    def upstreamTrailers(self, trailers: RawHeaders):
+        self._responseForwarded = True
+        self._toDownstream.append(("trailers", trailers))
+        self._flushToDownstream()
+
+    def upstreamEnded(self):
+        self._responseEnded = True
+        if self._requestEnded:
+            self._upstreamClosed = True
+        if not self._responseForwarded:
+            # the response ended with DATA, without trailers
+            self._responseForwarded = True
+            self._toDownstream.append(("end",))
+        self._flushToDownstream()
+
+    def upstreamReset(self, errorCode: int):
+        self._upstreamClosed = True
+        self._dropRequest()
+        if self._responseForwarded or self.cancelled:
+            # like the NO_ERROR reset a server sends after its response, when the request hasn't ended yet
+            return
+        self._responseForwarded = True
+        self._toDownstream.clear()
+        self.downstream.reset(errorCode)
+
+    def upstreamFailed(self, reason: str):
+        """Called when the upstream can't be reached, or the connection to it was lost."""
+        self._upstreamClosed = True
+        self._dropRequest()
+        if self._responseForwarded or self.cancelled:
+            return
+        self._responseForwarded = True
+        self._toDownstream.clear()
+        downstream = self.downstream
+        if downstream.ended or downstream.closed or downstream.cancelCode is not None:
+            return
+        if downstream.headersSent:
+            downstream.reset(ErrorCodes.CANCEL)
+            return
+        try:
+            downstream.sendTrailers(
+                status_trailers(StatusCode.UNAVAILABLE, reason, trailers_only=True)
+            )
+        except (ValueError, CallCancelledError):
+            # a write is still pending
+            downstream.reset(ErrorCodes.CANCEL)
+
+    def _dropRequest(self):
+        for item in self._toUpstream:
+            if item is not END_OF_REQUEST:
+                self.downstream.dataConsumed(item[1])
+        self._toUpstream.clear()
+
+    def _flushToDownstream(self):
+        if self._flushingDownstream:
+            return
+        self._flushingDownstream = True
+        downstream = self.downstream
+        try:
+            while self._toDownstream and not self._writing:
+                self._sendToDownstream(*self._toDownstream.popleft())
+        except CallCancelledError:
+            # the client went away, ``_downstreamClosed`` resets the upstream
+            self._toDownstream.clear()
+        except ValueError as e:
+            self._toDownstream.clear()
+            if not (downstream.ended or downstream.closed):
+                LOG.warning("could not forward the upstream's response of a gRPC call: %s", e)
+                downstream.reset(ErrorCodes.INTERNAL_ERROR)
+                if self.upstream is not None and not self._upstreamClosed:
+                    self._upstreamClosed = True
+                    self.upstream.resetStream(self.streamID, ErrorCodes.CANCEL)
+        finally:
+            self._flushingDownstream = False
+
+    def _sendToDownstream(self, kind: str, *args):
+        downstream = self.downstream
+        if kind == "headers":
+            downstream.sendHeaders(validate_headers(args[0]))
+        elif kind == "data":
+            data, flowControlledLength = args
+            self._writing = True
+            # may fire right away, while the loop in ``_flushToDownstream`` continues
+            downstream.writeData(data).addBoth(self._dataWritten, flowControlledLength)
+        elif kind == "trailers":
+            downstream.sendTrailers(validate_headers(args[0], trailers=downstream.headersSent))
+        elif kind == "end":
+            downstream.endStream()
+
+    def _dataWritten(self, result, flowControlledLength: int):
+        self._writing = False
+        if isinstance(result, Failure):
+            # the client went away, ``_downstreamClosed`` resets the upstream
+            return None
+        self._acknowledgeUpstream(flowControlledLength)
+        self._flushToDownstream()
+        return None
+
+    def _acknowledgeUpstream(self, length: int):
+        """Opens the upstream stream's flow-control window once the client took the data."""
+        if self.upstream is None or self._responseEnded or length <= 0:
+            return
+        self._unacknowledgedBytes += length
+        conn = self.upstream.conn
+        if self._unacknowledgedBytes < conn.local_settings.initial_window_size // 2:
+            return
+        increment = self._unacknowledgedBytes
+        self._unacknowledgedBytes = 0
+        try:
+            conn.increment_flow_control_window(increment, self.streamID)
+        except (h2.exceptions.ProtocolError, KeyError):
+            return
+        self.upstream.flush()
+
+
+class _UpstreamConnection(Protocol):
+    """An HTTP/2 client connection to the upstream, which carries the streams of forwarded calls."""
+
+    connectionWindowAckThreshold = 65535 // 4
+
+    def __init__(self, pool: "_UpstreamPool"):
+        self.pool = pool
+        self.conn = h2.connection.H2Connection(
+            h2.config.H2Configuration(client_side=True, header_encoding=None)
+        )
+        self.calls: dict[int, _ForwardedCall] = {}
+        self.ready = False
+        """Whether the upstream's SETTINGS arrived, which tell how many concurrent streams it accepts."""
+        self.closed = False
+        self.goingAway = False
+        self._unacknowledgedConnectionBytes = 0
+        self._readyTimeout = None
+
+    def connectionMade(self):
+        if ITCPTransport.providedBy(self.transport):
+            self.transport.setTcpNoDelay(True)
+        self.conn.initiate_connection()
+        self.flush()
+        self._readyTimeout = self.pool.reactor.callLater(
+            self.pool.connectTimeout, self.transport.abortConnection
+        )
+
+    def flush(self):
+        if self.closed:
+            return
+        data = self.conn.data_to_send()
+        if data:
+            self.transport.write(data)
+
+    def hasCapacity(self) -> bool:
+        return (
+            self.ready
+            and not self.closed
+            and not self.goingAway
+            and self.conn.open_outbound_streams < self.conn.remote_settings.max_concurrent_streams
+        )
+
+    def openStream(self, call: _ForwardedCall) -> int:
+        streamID = self.conn.get_next_available_stream_id()
+        self.conn.send_headers(streamID, call.requestHeaders)
+        self.calls[streamID] = call
+        self.flush()
+        return streamID
+
+    def resetStream(self, streamID: int, errorCode: int):
+        self.calls.pop(streamID, None)
+        if self.closed:
+            return
+        try:
+            self.conn.reset_stream(streamID, errorCode)
+        except h2.exceptions.ProtocolError:
+            pass
+        self.flush()
+        self.pool.capacityChanged()
+
+    def dataReceived(self, data: bytes):
+        try:
+            events = self.conn.receive_data(data)
+        except h2.exceptions.ProtocolError as e:
+            LOG.warning("HTTP/2 protocol error on the connection to the gRPC upstream: %s", e)
+            self.flush()
+            self.transport.loseConnection()
+            return
+        for event in events:
+            self._handleEvent(event)
+        self.flush()
+
+    def _handleEvent(self, event: h2.events.Event):
+        if isinstance(event, h2.events.RemoteSettingsChanged):
+            self._settingsChanged(event)
+        elif isinstance(event, h2.events.ConnectionTerminated):
+            self._goAway(event.last_stream_id)
+        elif isinstance(event, h2.events.WindowUpdated):
+            calls = [self.calls.get(event.stream_id)] if event.stream_id else self.calls.values()
+            for call in list(calls):
+                if call is not None:
+                    call.upstreamWindowUpdated()
+        else:
+            if isinstance(event, h2.events.DataReceived):
+                # like ``GrpcH2Connection``: the connection's window is opened as data arrives, the stream's once the
+                # client took the data, so a slow client holds back its own call only
+                self._acknowledgeConnectionData(event.flow_controlled_length)
+            self._handleStreamEvent(event)
+
+    def _settingsChanged(self, event: h2.events.RemoteSettingsChanged):
+        if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
+            for call in list(self.calls.values()):
+                call.upstreamWindowUpdated()
+        if not self.ready:
+            self.ready = True
+            if self._readyTimeout is not None and self._readyTimeout.active():
+                self._readyTimeout.cancel()
+            self.pool.connectionReady(self)
+        else:
+            self.pool.capacityChanged()
+
+    def _handleStreamEvent(self, event: h2.events.Event):
+        call = self.calls.get(getattr(event, "stream_id", None))
+        if call is None:
+            return
+        if isinstance(event, h2.events.ResponseReceived):
+            call.upstreamHeaders(list(event.headers), trailersOnly=event.stream_ended is not None)
+        elif isinstance(event, h2.events.DataReceived):
+            call.upstreamData(event.data, event.flow_controlled_length)
+        elif isinstance(event, h2.events.TrailersReceived):
+            call.upstreamTrailers(list(event.headers))
+        elif isinstance(event, h2.events.StreamEnded):
+            call.upstreamEnded()
+            if call._requestEnded:
+                self.callFinished(event.stream_id)
+        elif isinstance(event, h2.events.StreamReset):
+            self.calls.pop(event.stream_id, None)
+            call.upstreamReset(event.error_code)
+            self.pool.capacityChanged()
+
+    def _acknowledgeConnectionData(self, length: int):
+        if length <= 0:
+            return
+        self._unacknowledgedConnectionBytes += length
+        if self._unacknowledgedConnectionBytes < self.connectionWindowAckThreshold:
+            return
+        increment = self._unacknowledgedConnectionBytes
+        self._unacknowledgedConnectionBytes = 0
+        try:
+            self.conn.increment_flow_control_window(increment)
+        except h2.exceptions.ProtocolError:
+            pass
+
+    def _goAway(self, lastStreamID: int | None):
+        self.goingAway = True
+        for streamID, call in list(self.calls.items()):
+            if lastStreamID is None or streamID > lastStreamID:
+                # the upstream didn't process the call
+                self.calls.pop(streamID)
+                call.upstreamFailed("The upstream refused the call")
+        self.pool.connectionClosed(self)
+        if not self.calls:
+            self.transport.loseConnection()
+
+    def connectionLost(self, reason: Failure = None):
+        self.closed = True
+        if self._readyTimeout is not None and self._readyTimeout.active():
+            self._readyTimeout.cancel()
+        calls = list(self.calls.values())
+        self.calls.clear()
+        for call in calls:
+            call.upstreamFailed("Connection to the upstream lost")
+        self.pool.connectionClosed(self)
+
+    def callFinished(self, streamID: int):
+        """Called when both sides of a call's stream have ended."""
+        self.calls.pop(streamID, None)
+        self.pool.capacityChanged()
+
+
+class _UpstreamPool:
+    """The connections to one upstream, and the calls waiting for room on one of them."""
+
+    def __init__(self, host: str, port: int, reactor, connectTimeout: float):
+        self.host = host
+        self.port = port
+        self.reactor = reactor
+        self.connectTimeout = connectTimeout
+        self.connections: list[_UpstreamConnection] = []
+        self.connecting: list[_UpstreamConnection] = []
+        self.waiting: deque[_ForwardedCall] = deque()
+
+    def acquire(self, call: _ForwardedCall):
+        self.waiting.append(call)
+        self._dispatch()
+
+    def _dispatch(self):
+        while self.waiting:
+            call = self.waiting[0]
+            if call.cancelled:
+                self.waiting.popleft()
+                continue
+            connection = next((c for c in self.connections if c.hasCapacity()), None)
+            if connection is None:
+                if not self.connecting:
+                    self._connect()
+                return
+            self.waiting.popleft()
+            call.upstreamReady(connection)
+
+    def _connect(self):
+        protocol = _UpstreamConnection(self)
+        self.connecting.append(protocol)
+        endpoint = HostnameEndpoint(self.reactor, self.host, self.port, timeout=self.connectTimeout)
+        d = connectProtocol(endpoint, protocol)
+        d.addErrback(self._connectFailed, protocol)
+
+    def _connectFailed(self, failure: Failure, protocol: _UpstreamConnection):
+        if protocol in self.connecting:
+            self.connecting.remove(protocol)
+        self._failWaiting(
+            f"Upstream {self.host}:{self.port} unavailable: {failure.getErrorMessage()}"
+        )
+
+    def _failWaiting(self, reason: str):
+        waiting, self.waiting = self.waiting, deque()
+        for call in waiting:
+            call.upstreamFailed(reason)
+
+    def connectionReady(self, connection: _UpstreamConnection):
+        if connection in self.connecting:
+            self.connecting.remove(connection)
+        self.connections.append(connection)
+        self._dispatch()
+
+    def connectionClosed(self, connection: _UpstreamConnection):
+        if connection in self.connecting:
+            # lost before the upstream's SETTINGS arrived, retrying would likely fail the same way
+            self.connecting.remove(connection)
+            self._failWaiting(f"Upstream {self.host}:{self.port} closed the connection")
+            return
+        if connection in self.connections:
+            self.connections.remove(connection)
+        self._dispatch()
+
+    def capacityChanged(self):
+        self._dispatch()
+
+    def close(self):
+        self._failWaiting("Proxy closed")
+        for connection in [*self.connections, *self.connecting]:
+            if connection.transport is not None:
+                connection.transport.loseConnection()
