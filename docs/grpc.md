@@ -124,6 +124,12 @@ The proxy keeps a pool of connections to the upstream, and respects the number o
 allows on a connection.
 When the upstream can't be reached, the client gets an `UNAVAILABLE` status.
 
+## Idle connections
+
+Twisted closes connections that were idle for the site's `timeOut` (60 seconds by default).
+gRPC streams may stay silent for much longer, like a Pub/Sub StreamingPull while no messages flow, so a connection
+with an open gRPC stream pings the client instead, and stays open as long as the client answers.
+
 ## Threads
 
 Each gRPC call runs in a thread of the reactor's threadpool for its whole lifetime, like websockets do, unless it is

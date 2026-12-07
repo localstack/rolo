@@ -124,6 +124,8 @@ class GrpcH2Connection(H2Connection):
       the connection.
     * makes the limits of twisted's Rapid Reset protection (CVE-2023-44487) configurable, since gRPC clients reset a
       stream for every cancelled call or exceeded deadline.
+    * keeps connections with open gRPC streams from timing out while the client is still there, see
+      ``timeoutConnection``.
     """
 
     grpcListener: GrpcListener | None
@@ -159,14 +161,38 @@ class GrpcH2Connection(H2Connection):
         self.grpcListener = grpcListener
         self._threadpool = threadpool
         self._unacknowledgedConnectionBytes = 0
+        self._idlePingSent = False
 
     def dataReceived(self, data):
+        # anything from the client shows it's still there, see ``timeoutConnection``
+        self._idlePingSent = False
         super().dataReceived(data)
         if self.conn.windowSettingsChanged:
             self.conn.windowSettingsChanged = False
             for stream in list(self.streams.values()):
                 if isinstance(stream, GrpcStream):
                     stream.windowUpdated()
+
+    def timeoutConnection(self):
+        """
+        twisted times out a connection that received and sent nothing for ``timeOut`` seconds (60 by default), even
+        with streams open. gRPC streams may stay silent for much longer, like a Pub/Sub StreamingPull while no messages
+        flow. While a gRPC stream is open, the connection pings the client instead, like gRPC servers do with
+        keepalive pings, and times out only if the client didn't answer, or send anything else, until the next
+        timeout. Connections without gRPC streams time out as before.
+        """
+        if self.conn.grpcStreams and not self._idlePingSent:
+            try:
+                self.conn.ping(b"rolo-idl")
+            except h2.exceptions.ProtocolError:
+                super().timeoutConnection()
+                return
+            self._idlePingSent = True
+            self._tryToWriteControlData()
+            # restarts the timeout, which already fired
+            self.setTimeout(self.timeOut)
+            return
+        super().timeoutConnection()
 
     def _requestReceived(self, event: h2.events.RequestReceived):
         if self.grpcListener is None or not is_grpc_request(event.headers):

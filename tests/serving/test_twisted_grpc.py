@@ -1050,6 +1050,97 @@ class TestRobustness:
             assert response.trailers == [(b"grpc-status", b"0")]
 
 
+class TestIdleTimeout:
+    """twisted times out connections that are idle for the site's ``timeOut``, 60 seconds by default, 1 second
+    here."""
+
+    def test_silent_grpc_stream_survives(self, serve_twisted_tcp_server, router, gateway):
+        @route("/test.Idle/Bidi", methods=["GRPC"])
+        def bidi(request: GrpcRequest):
+            for message in request.call:
+                request.call.send(message)
+
+        router.add(bidi)
+        site = TwistedGateway(gateway, grpc=True)
+        site.timeOut = 1
+        server = serve_twisted_tcp_server(site)
+        echoed = threading.Event()
+
+        def requests():
+            yield b"one"
+            _wait(echoed)
+            # silent for longer than the timeout, like a StreamingPull while no messages flow
+            time.sleep(3)
+            yield b"two"
+
+        responses = []
+        with grpc.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            for response in channel.stream_stream("/test.Idle/Bidi")(requests(), timeout=10):
+                responses.append(response)
+                echoed.set()
+
+        assert responses == [b"one", b"two"]
+
+    def test_connection_without_grpc_streams_times_out(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        @route("/hello", methods=["GET"])
+        def hello(request: Request):
+            return "hello"
+
+        router.add(hello)
+        site = TwistedGateway(gateway, grpc=True)
+        site.timeOut = 1
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/hello", method=b"GET", content_type=None, end_stream=True)
+        assert client.response(stream_id).data == b"hello"
+
+        closed = False
+        deadline = time.monotonic() + 5
+        while not closed and time.monotonic() < deadline:
+            try:
+                client.read(0.5)
+            except TimeoutError:
+                continue
+            except (ConnectionError, OSError):
+                closed = True
+
+        assert closed
+        goaways = [e for e in client.events[0] if isinstance(e, h2.events.ConnectionTerminated)]
+        assert [e.error_code for e in goaways] == [0]
+
+    def test_unresponsive_client_times_out(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """A client that stops answering, like one behind a broken network, doesn't keep the connection open
+        forever, even with a gRPC stream open."""
+        outcome = {}
+        done = threading.Event()
+
+        @route("/test.Idle/Wait", methods=["GRPC"])
+        def wait(request: GrpcRequest):
+            try:
+                request.call.receive(timeout=10)
+            except CallCancelledError as e:
+                outcome["error"] = e
+            finally:
+                done.set()
+
+        router.add(wait)
+        site = TwistedGateway(gateway, grpc=True)
+        site.timeOut = 1
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+
+        # the client never reads again, so it doesn't answer the server's ping
+        client.start(b"/test.Idle/Wait")
+
+        _wait(done, timeout=6)
+        assert outcome["error"].code == StatusCode.CANCELLED
+
+
 class TestMixedConnection:
     def test_grpc_and_http_on_one_connection(
         self, serve_twisted_tcp_server, raw_client, router, gateway

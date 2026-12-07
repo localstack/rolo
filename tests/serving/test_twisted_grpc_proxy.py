@@ -115,7 +115,7 @@ def serve_proxy(serve_twisted_tcp_server):
     """Serves a gateway that forwards all gRPC calls to the given upstream, and returns the server and the proxy."""
     proxies = []
 
-    def _serve(upstream: str, on_done=None):
+    def _serve(upstream: str, on_done=None, timeout: float = None):
         proxy = GrpcStreamProxy(upstream, connect_timeout=2)
         proxies.append(proxy)
         router = Router(handler_dispatcher())
@@ -132,6 +132,8 @@ def serve_proxy(serve_twisted_tcp_server):
 
         router.add([forward, http])
         site = TwistedGateway(Gateway(request_handlers=[RouterHandler(router)]), grpc=True)
+        if timeout is not None:
+            site.timeOut = timeout
         return serve_twisted_tcp_server(site), proxy
 
     yield _serve
@@ -251,6 +253,27 @@ class TestStreamingModes:
             received.set()
 
         assert responses == [b"one", b"two", b"x" * 200_000]
+
+    def test_silent_bidi_survives_idle_timeout(self, grpcio_upstream, serve_proxy, channel_to):
+        """A forwarded stream that stays silent for longer than the site's idle timeout stays open."""
+        upstream, _ = grpcio_upstream()
+        server, _ = serve_proxy(upstream, timeout=1)
+        echoed = threading.Event()
+
+        def requests():
+            yield b"one"
+            _wait(echoed)
+            time.sleep(3)
+            yield b"two"
+
+        responses = []
+        for response in channel_to(server).stream_stream("/test.Upstream/Bidi")(
+            requests(), timeout=10
+        ):
+            responses.append(response)
+            echoed.set()
+
+        assert responses == [b"one", b"two"]
 
     def test_status_and_outcome(self, grpcio_upstream, serve_proxy, channel_to):
         upstream, _ = grpcio_upstream()
