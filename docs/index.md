@@ -37,6 +37,7 @@ router
 handler_chain
 gateway
 websockets
+grpc
 serving
 ```
 

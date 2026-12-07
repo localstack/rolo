@@ -1,10 +1,17 @@
 import logging
 import typing as t
 
+from werkzeug.exceptions import HTTPException
+
+from ..grpc.errors import GrpcError
+from ..grpc.status import StatusCode, from_http_status
 from ..request import Request
 from ..response import Response
 from ..websocket.request import WebSocketRequest
 from .chain import ExceptionHandler, Handler, HandlerChain, RequestContext
+
+if t.TYPE_CHECKING:
+    from ..grpc.request import GrpcRequest
 
 LOG = logging.getLogger(__name__)
 
@@ -79,3 +86,57 @@ class Gateway:
             if request.is_rejected():
                 return
             request.reject(response)
+
+    def accept_grpc(self, request: "GrpcRequest"):
+        """
+        Similar to ``process``, this method is called by webservers specifically for ``GrpcRequest``. It runs the
+        handler chain (request handlers, exception handlers, response handlers and finalizers) with a ``Response``
+        whose status is 0. Handlers and endpoints handle the call through ``request.call`` or
+        ``request.grpc_stream``, so the response is never sent, and its headers never reach the client.
+
+        If the call is still open after the handler chain, it is finished with a status derived from what happened:
+
+        * an exception was raised in a request handler: a ``GrpcError`` ends the call with its status, a werkzeug
+          ``HTTPException`` with the matching status (see ``rolo.grpc.status.from_http_status``), and any other
+          exception with ``UNKNOWN``.
+        * the response status is still 0, since no handler took care of the call: ``UNIMPLEMENTED``.
+        * the response status is 2xx: ``OK``.
+        * any other response status: the matching status, with the response body as message.
+
+        To map exceptions to a status yourself, finish the call in an exception handler with
+        ``context.request.call.finish(...)``.
+
+        :param request: The incoming gRPC request.
+        """
+        errors: list[Exception] = []
+
+        def _record_exception(_chain, exception, _context, _response):
+            errors.append(exception)
+
+        chain = self.new_chain()
+        # copy the list, the chain shares it with the gateway
+        chain.exception_handlers = [*chain.exception_handlers, _record_exception]
+        context = self.context_class(request)
+        response = Response(status=0)
+
+        chain.handle(context, response)
+
+        call = request.call
+        if call.done or request.grpc_stream.handed_off:
+            return
+
+        if errors:
+            error = errors[-1]
+            if isinstance(error, GrpcError):
+                call.finish(error.code, error.details, error.trailing_metadata)
+            elif isinstance(error, HTTPException):
+                call.finish(from_http_status(error.code), error.description)
+            else:
+                call.finish(StatusCode.UNKNOWN, f"Exception calling application: {error}")
+        elif not response.status_code:
+            call.finish(StatusCode.UNIMPLEMENTED, f"Method not found: {request.path}")
+        elif 200 <= response.status_code < 300:
+            call.finish(StatusCode.OK)
+        else:
+            details = response.get_data(as_text=True)[:1024] or response.status
+            call.finish(from_http_status(response.status_code), details)

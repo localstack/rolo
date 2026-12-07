@@ -28,6 +28,7 @@ from zope.interface import implementer
 
 from rolo.gateway import Gateway
 from rolo.gateway.wsgi import WsgiGateway
+from rolo.grpc import GrpcListener, GrpcRequest
 from rolo.serving import SERVER_HEADER_PASSTHROUGH
 from rolo.websocket import (
     WebSocketDisconnectedError,
@@ -41,6 +42,7 @@ from rolo.websocket import (
 )
 
 if H2_ENABLED:
+    from rolo.serving.twisted_grpc import GrpcH2Connection
     from rolo.serving.twisted_h2 import RoloH2Connection
 
 if t.TYPE_CHECKING:
@@ -237,8 +239,9 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
     all, like the AWS SDK for Java v2 Netty client with its default ``ProtocolNegotiation.ASSUME_PROTOCOL``. AWS
     accepts such connections.
 
-    Both ways to HTTP/2, prior knowledge and ALPN, go through ``_switchToH2``, which builds a ``RoloH2Connection``
-    instead of twisted's ``H2Connection``.
+    Both ways to HTTP/2, prior knowledge and ALPN, go through ``_switchToH2``, which builds the HTTP/2 connection with
+    the factory's ``buildH2Connection`` (see ``TwistedGateway.buildH2Connection``), or a ``RoloH2Connection`` if the
+    factory has none, instead of twisted's ``H2Connection``.
     """
 
     _prefaceBuffer = b""
@@ -271,7 +274,7 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
 
     def _switchToH2(self):
         """
-        Replaces the HTTP/1 channel with a ``RoloH2Connection``, the same way
+        Replaces the HTTP/1 channel with the HTTP/2 connection ``_buildH2Connection`` builds, the same way
         ``_GenericHTTPChannelProtocol.dataReceived`` does with twisted's ``H2Connection`` when ALPN negotiated ``h2``.
         """
         if not H2_ENABLED:
@@ -285,7 +288,7 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
         self._channel.setTimeout(None)
 
         transport = self._channel.transport
-        self._channel = RoloH2Connection()
+        self._channel = self._buildH2Connection()
         self._channel.requestFactory = self._requestFactory
         self._channel.site = self._site
         self._channel.factory = self._factory
@@ -297,6 +300,12 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
         networkProducer.registerProducer(self._channel, True)
 
         self._negotiatedProtocol = b"h2"
+
+    def _buildH2Connection(self) -> "RoloH2Connection":
+        build = getattr(self._factory, "buildH2Connection", None)
+        if build is not None:
+            return build()
+        return RoloH2Connection()
 
 
 class HeaderPreservingHTTPChannel(HTTPChannel):
@@ -735,11 +744,36 @@ class TwistedGateway(Site):
     """
     Expose a Gateway as a ``twisted.web.server.Site`` which is a ProtocolFactory that can be served via
     ``reactor.listenTCP``.
+
+    With ``grpc=True``, the gateway also serves gRPC calls over HTTP/2: they reach the gateway as
+    ``rolo.grpc.GrpcRequest`` through ``Gateway.accept_grpc``, while all other requests on the same connection are
+    served through WSGI as before. Without it, gRPC calls are served like any other HTTP request.
     """
 
-    def __init__(self, gateway: Gateway):
+    grpcListener: GrpcListener | None
+    """The listener that handles gRPC calls, or ``None`` if gRPC serving is disabled."""
+
+    def __init__(self, gateway: Gateway, grpc: bool = False):
+        """
+        :param gateway: the gateway to serve
+        :param grpc: whether to serve gRPC calls natively, which requires twisted's HTTP/2 support
+        """
         super().__init__(
             resource=GatewayResource(gateway, reactor, reactor.getThreadPool()),
             requestFactory=TwistedRequestAdapter,
         )
         self.protocol = HeaderPreservingHTTPChannel.protocol_factory
+        if grpc and not H2_ENABLED:
+            raise ValueError("serving gRPC requires twisted's HTTP/2 support (twisted[http2])")
+        self.grpcListener = GrpcRequest.listener(gateway.accept_grpc) if grpc else None
+
+    def buildH2Connection(self) -> "RoloH2Connection":
+        """
+        Builds the HTTP/2 connection for a connection that switched to HTTP/2, see
+        ``PriorKnowledgeHTTPChannelProtocol``.
+
+        :return: a ``GrpcH2Connection`` if gRPC serving is enabled, otherwise a ``RoloH2Connection``
+        """
+        if self.grpcListener is None:
+            return RoloH2Connection()
+        return GrpcH2Connection(grpcListener=self.grpcListener, threadpool=reactor.getThreadPool())
