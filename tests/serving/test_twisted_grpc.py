@@ -17,7 +17,7 @@ from twisted.internet.address import IPv4Address
 from twisted.web import _http2
 from twisted.web import http as twisted_http
 from twisted.web._http2 import H2Connection
-from werkzeug.exceptions import Forbidden
+from werkzeug.exceptions import Forbidden, MethodNotAllowed
 
 from rolo import Request, Response, Router, route
 from rolo.gateway import Gateway, HandlerChain, RequestContext
@@ -692,6 +692,56 @@ class TestStatus:
         channel, _ = serve_grpc_h2c(gateway)
 
         assert channel.unary_unary("/test.Status/Return")(b"", timeout=5) == b"result"
+
+    def test_route_for_other_method_is_unimplemented(self, serve_grpc_h2c, router, gateway):
+        """A route that matches the path, but not the GRPC method, makes the router raise a MethodNotAllowed: for
+        gRPC, the method doesn't exist."""
+
+        @route("/test.Rest/<path:path>", methods=["POST"])
+        def rest(request: Request, path: str):
+            return "rest"
+
+        router.add(rest)
+        channel, _ = serve_grpc_h2c(gateway)
+
+        with pytest.raises(grpc.RpcError) as e:
+            channel.unary_unary("/test.Rest/Method")(b"", timeout=5)
+
+        assert e.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        assert e.value.details() == "Method not found: /test.Rest/Method"
+
+    @pytest.mark.parametrize("raised", [True, False], ids=["raised", "response"])
+    def test_method_not_allowed_is_unimplemented(self, serve_grpc_h2c, raised):
+        def not_allowed(chain: HandlerChain, context: RequestContext, response: Response):
+            if raised:
+                raise MethodNotAllowed()
+            chain.respond(405, "not allowed")
+
+        channel, _ = serve_grpc_h2c(Gateway(request_handlers=[not_allowed]))
+
+        with pytest.raises(grpc.RpcError) as e:
+            channel.unary_unary("/test.Status/NotAllowed")(b"", timeout=5)
+
+        assert e.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        assert e.value.details() == "Method not found: /test.Status/NotAllowed"
+
+    def test_listener_maps_method_not_allowed(self, serve_twisted_tcp_server):
+        """``GrpcRequest.listener`` maps HTTP errors the same way as the gateway."""
+
+        @GrpcRequest.listener
+        def listener(request: GrpcRequest):
+            raise MethodNotAllowed()
+
+        site = TwistedGateway(Gateway())
+        site.buildH2Connection = lambda: GrpcH2Connection(grpcListener=listener)
+        server = serve_twisted_tcp_server(site)
+
+        with grpc.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            with pytest.raises(grpc.RpcError) as e:
+                channel.unary_unary("/test.Listener/Method")(b"", timeout=5)
+
+        assert e.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        assert e.value.details() == "Method not found: /test.Listener/Method"
 
     def test_response_status_mapping(self, serve_grpc_h2c):
         """A handler chain that only knows HTTP responses still ends the call with a matching status."""

@@ -109,8 +109,8 @@ class GrpcRequest(_SansIORequest):
         """
         Turns a function that handles a ``GrpcRequest`` into a ``GrpcListener`` that servers can call. Exceptions
         raised by the function end the call with a status: a ``GrpcError`` with its own, a werkzeug
-        ``HTTPException`` with the matching one (``NotFound`` becomes ``UNIMPLEMENTED``), and any other exception
-        with ``UNKNOWN``. A function that returns without ending the call ends it with ``OK``. Example::
+        ``HTTPException`` with the matching one (see ``status_for_http_error``), and any other exception with
+        ``UNKNOWN``. A function that returns without ending the call ends it with ``OK``. Example::
 
             @GrpcRequest.listener
             def app(request: GrpcRequest):
@@ -132,7 +132,7 @@ class GrpcRequest(_SansIORequest):
             except GrpcError as e:
                 _finish_safely(request, e.code, e.details, e.trailing_metadata)
             except HTTPException as e:
-                _finish_safely(request, from_http_status(e.code), e.description)
+                _finish_safely(request, *status_for_http_error(request, e.code, e.description))
             except Exception as e:
                 LOG.exception("exception while handling gRPC call %s", request.path)
                 _finish_safely(request, StatusCode.UNKNOWN, f"Exception calling application: {e}")
@@ -140,6 +140,25 @@ class GrpcRequest(_SansIORequest):
                 _finish_safely(request, StatusCode.OK)
 
         return application
+
+
+def status_for_http_error(
+    request: GrpcRequest, status_code: int | None, details: str | None = None
+) -> tuple[StatusCode, str | None]:
+    """
+    Maps an HTTP error that came up while handling a gRPC call to a gRPC status, as described in
+    https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md, so ``404 Not Found`` becomes
+    ``UNIMPLEMENTED``. ``405 Method Not Allowed`` becomes ``UNIMPLEMENTED`` as well: a route matches the path of the
+    call, but not the ``GRPC`` method, which for gRPC is a method that doesn't exist, like when no route matches.
+
+    :param request: the gRPC request
+    :param status_code: the HTTP status code
+    :param details: the message of the error
+    :return: the status code and message to end the call with
+    """
+    if status_code == 405:
+        return StatusCode.UNIMPLEMENTED, f"Method not found: {request.path}"
+    return from_http_status(status_code), details
 
 
 def _finish_safely(
