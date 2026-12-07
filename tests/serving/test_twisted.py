@@ -36,6 +36,7 @@ from rolo import Request, Response, Router, route
 from rolo.dispatcher import handler_dispatcher
 from rolo.gateway import Gateway, HandlerChain, RequestContext
 from rolo.gateway.handlers import RouterHandler
+from rolo.serving import SERVER_HEADER_PASSTHROUGH
 from rolo.serving.twisted import (
     H2_PREFACE,
     HeaderPreservingHTTPChannel,
@@ -540,6 +541,63 @@ def test_http1_repeated_request_header_casing(serve_twisted_gateway, headers_gat
         ["cookie", "first=1"],
         ["cookie", "second=2"],
     ]
+
+
+@pytest.mark.parametrize("http2", [False, True], ids=["http1", "http2"])
+@pytest.mark.parametrize(
+    "passthrough, app_server_headers",
+    [
+        (False, [("Server", "upstream/1.0")]),
+        (True, [("Server", "upstream/1.0")]),
+        (True, []),
+        (True, [("server", "upstream/1.0"), ("server", "proxy/2.0")]),
+    ],
+    ids=["no-passthrough", "passthrough", "passthrough-without-app-server", "passthrough-multiple"],
+)
+def test_server_header_passthrough(serve_twisted_gateway, http2, passthrough, app_server_headers):
+    """Twisted sends its own ``Server`` header and drops the application's. With ``SERVER_HEADER_PASSTHROUGH`` set
+    in the environ, the response carries exactly the application's ``Server`` headers, or none at all. The ``Date``
+    header is always twisted's."""
+    app_date = "Thu, 01 Jan 1970 00:00:00 GMT"
+
+    def handler(chain: HandlerChain, context: RequestContext, response: Response):
+        if passthrough:
+            context.request.environ[SERVER_HEADER_PASSTHROUGH] = True
+        for name, value in app_server_headers:
+            response.headers.add(name, value)
+        response.headers["Date"] = app_date
+        response.data = "ok"
+
+    server = serve_twisted_gateway(Gateway(request_handlers=[handler]))
+    if http2:
+        client = httpx.Client(http1=False, http2=True, trust_env=False)
+    else:
+        client = httpx.Client(trust_env=False)
+
+    with client:
+        response = client.get(server.url + "/")
+
+    assert response.http_version == ("HTTP/2" if http2 else "HTTP/1.1")
+    assert response.status_code == 200
+    assert response.text == "ok"
+
+    server_headers = [
+        (name.decode(), value.decode())
+        for name, value in response.headers.raw
+        if name.lower() == b"server"
+    ]
+    if passthrough:
+        # header names are lowercase on the wire over HTTP/2, and keep the application's casing over HTTP/1.1
+        assert server_headers == [
+            (name.lower() if http2 else name, value) for name, value in app_server_headers
+        ]
+    else:
+        assert len(server_headers) == 1
+        assert server_headers[0][1].startswith("TwistedWeb")
+
+    dates = response.headers.get_list("date")
+    assert len(dates) == 1
+    assert dates[0] != app_date
 
 
 def test_request_header_adapter_casing():

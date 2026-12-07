@@ -28,6 +28,7 @@ from zope.interface import implementer
 
 from rolo.gateway import Gateway
 from rolo.gateway.wsgi import WsgiGateway
+from rolo.serving import SERVER_HEADER_PASSTHROUGH
 from rolo.websocket import (
     WebSocketDisconnectedError,
     WebSocketEnvironment,
@@ -357,6 +358,23 @@ class HeaderPreservingWSGIResponse(_WSGIResponse):
             header = header.encode("latin-1")
             self.request.responseHeaders.rememberHeaderCasing(header)
         return result
+
+    def _sendResponseHeaders(self):
+        super()._sendResponseHeaders()
+        # twisted drops the ``Server`` header set by the application, and ``Request.process`` already set its own.
+        # the application can opt in to sending exactly its own ``Server`` header(s), or none at all. this runs in
+        # the reactor thread once the response started, and sees the environ key the same way it sees
+        # ``self.status`` and ``self.headers``: set by the application thread before it handed over to the reactor.
+        if not self.environ.get(SERVER_HEADER_PASSTHROUGH):
+            return
+        values = [
+            value.encode("latin-1") for name, value in self.headers if name.lower() == "server"
+        ]
+        if values:
+            # ``startResponse`` remembered the casing the application used for the header name
+            self.request.responseHeaders.setRawHeaders(b"Server", values)
+        else:
+            self.request.responseHeaders.removeHeader(b"Server")
 
 
 class HeaderPreservingWSGIResource(WSGIResource):
