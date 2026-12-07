@@ -156,7 +156,15 @@ class _ForwardedCall:
             self._toUpstream.append(END_OF_REQUEST)
         else:
             data, flowControlledLength = item
-            self._toUpstream.append([data, flowControlledLength, 0])
+            last = self._toUpstream[-1] if self._toUpstream else None
+            if isinstance(last, list):
+                # join the data, so the queue holds no more than the client's window, however small its frames are
+                if not isinstance(last[0], bytearray):
+                    last[0] = bytearray(last[0])
+                last[0] += data
+                last[1] += flowControlledLength
+            else:
+                self._toUpstream.append([data, flowControlledLength, 0])
         self._flushToUpstream()
 
     def _downstreamClosed(self):
@@ -168,13 +176,17 @@ class _ForwardedCall:
                 errorCode = ErrorCodes.NO_ERROR if self._responseEnded else ErrorCodes.CANCEL
                 self.upstream.resetStream(self.streamID, errorCode)
             return
-        # the client reset the stream, or the connection to the client was lost
+        # the client reset the stream, with an error code that is forwarded as it is, or the connection to the client
+        # was lost
         self.cancelled = True
         self._toUpstream.clear()
         self._toDownstream.clear()
         if self.upstream is not None and not self._upstreamClosed:
             self._upstreamClosed = True
-            self.upstream.resetStream(self.streamID, ErrorCodes.CANCEL)
+            errorCode = self.downstream.resetCode
+            self.upstream.resetStream(
+                self.streamID, ErrorCodes.CANCEL if errorCode is None else errorCode
+            )
 
     def upstreamReady(self, connection: "_UpstreamConnection"):
         """Called by the pool with a connection that has room for the call."""
@@ -201,10 +213,14 @@ class _ForwardedCall:
         except h2.exceptions.StreamClosedError:
             # the upstream closed the stream, its reset event follows
             self._upstreamClosed = True
-            for item in self._toUpstream:
-                if item is not END_OF_REQUEST:
-                    self.downstream.dataConsumed(item[1])
-            self._toUpstream.clear()
+            self._dropRequest()
+        except h2.exceptions.ProtocolError as e:
+            # the connection to the upstream is broken. this may run in the client connection's ``dataReceived``,
+            # where an error would drop the whole client connection
+            LOG.warning("could not forward a gRPC request to the upstream: %s", e)
+            self.upstream.resetStream(self.streamID, ErrorCodes.CANCEL)
+            self.upstreamFailed(f"Connection to the upstream failed: {e}")
+            return
         self.upstream.flush()
 
     def _sendToUpstream(self, item) -> bool:
@@ -227,7 +243,7 @@ class _ForwardedCall:
             if window <= 0:
                 return False
             end = min(len(data), offset + window)
-            conn.send_data(self.streamID, data[offset:end])
+            conn.send_data(self.streamID, bytes(data[offset:end]))
             item[2] = offset = end
         if offset == len(data):
             self._toUpstream.popleft()
@@ -239,6 +255,9 @@ class _ForwardedCall:
 
     def upstreamHeaders(self, headers: RawHeaders, trailersOnly: bool):
         if trailersOnly:
+            # the end of the stream follows as its own event, but forwarding the trailers may end the call towards
+            # the client (and run ``_downstreamClosed``) before that
+            self._responseEnded = True
             self._responseForwarded = True
             self._toDownstream.append(("trailers", headers))
         else:
@@ -250,6 +269,7 @@ class _ForwardedCall:
         self._flushToDownstream()
 
     def upstreamTrailers(self, trailers: RawHeaders):
+        self._responseEnded = True
         self._responseForwarded = True
         self._toDownstream.append(("trailers", trailers))
         self._flushToDownstream()
@@ -310,7 +330,7 @@ class _ForwardedCall:
         try:
             while self._toDownstream and not self._writing:
                 self._sendToDownstream(*self._toDownstream.popleft())
-        except CallCancelledError:
+        except (CallCancelledError, h2.exceptions.ProtocolError):
             # the client went away, ``_downstreamClosed`` resets the upstream
             self._toDownstream.clear()
         except ValueError as e:
@@ -364,6 +384,37 @@ class _ForwardedCall:
         self.upstream.flush()
 
 
+class _DrainingStateMachine(h2.connection.H2ConnectionStateMachine):
+    """
+    An h2 connection state machine that stays open when a GOAWAY arrives. h2 closes the connection right away, and
+    then refuses all frames, also those of the streams the GOAWAY lets finish, so a graceful shutdown of the upstream
+    (or a connection rotation like grpc-go's ``MaxConnectionAge``) would fail every call in flight.
+    """
+
+    _transitions = {
+        **h2.connection.H2ConnectionStateMachine._transitions,
+        (h2.connection.ConnectionState.CLIENT_OPEN, h2.connection.ConnectionInputs.RECV_GOAWAY): (
+            None,
+            h2.connection.ConnectionState.CLIENT_OPEN,
+        ),
+    }
+
+
+class _DrainingH2Connection(h2.connection.H2Connection):
+    """
+    An h2 client connection that lets the streams below the ``last_stream_id`` of a GOAWAY finish. The proxy opens no
+    new streams on it after the GOAWAY, and closes it once the remaining streams finished.
+    """
+
+    def __init__(self, config: h2.config.H2Configuration):
+        super().__init__(config=config)
+        self.state_machine = _DrainingStateMachine()
+
+    def clear_outbound_data_buffer(self) -> None:
+        # h2 drops the frames not sent yet when a GOAWAY arrives, which the remaining streams still need
+        pass
+
+
 class _UpstreamConnection(Protocol):
     """An HTTP/2 client connection to the upstream, which carries the streams of forwarded calls."""
 
@@ -371,7 +422,7 @@ class _UpstreamConnection(Protocol):
 
     def __init__(self, pool: "_UpstreamPool"):
         self.pool = pool
-        self.conn = h2.connection.H2Connection(
+        self.conn = _DrainingH2Connection(
             h2.config.H2Configuration(client_side=True, header_encoding=None)
         )
         self.calls: dict[int, _ForwardedCall] = {}
@@ -414,15 +465,15 @@ class _UpstreamConnection(Protocol):
         return streamID
 
     def resetStream(self, streamID: int, errorCode: int):
-        self.calls.pop(streamID, None)
         if self.closed:
+            self.calls.pop(streamID, None)
             return
         try:
             self.conn.reset_stream(streamID, errorCode)
         except h2.exceptions.ProtocolError:
             pass
         self.flush()
-        self.pool.capacityChanged()
+        self.callFinished(streamID)
 
     def dataReceived(self, data: bytes):
         try:
@@ -433,7 +484,14 @@ class _UpstreamConnection(Protocol):
             self.transport.loseConnection()
             return
         for event in events:
-            self._handleEvent(event)
+            try:
+                self._handleEvent(event)
+            except Exception:
+                LOG.exception("error handling %s from the gRPC upstream", event)
+                streamID = getattr(event, "stream_id", None)
+                if call := self.calls.get(streamID):
+                    self.resetStream(streamID, ErrorCodes.INTERNAL_ERROR)
+                    call.upstreamFailed("Internal error of the proxy")
         self.flush()
 
     def _handleEvent(self, event: h2.events.Event):
@@ -480,9 +538,8 @@ class _UpstreamConnection(Protocol):
             if call._requestEnded:
                 self.callFinished(event.stream_id)
         elif isinstance(event, h2.events.StreamReset):
-            self.calls.pop(event.stream_id, None)
+            self.callFinished(event.stream_id)
             call.upstreamReset(event.error_code)
-            self.pool.capacityChanged()
 
     def _acknowledgeConnectionData(self, length: int):
         if length <= 0:
@@ -498,6 +555,7 @@ class _UpstreamConnection(Protocol):
             pass
 
     def _goAway(self, lastStreamID: int | None):
+        """The upstream closes the connection, after the streams up to ``lastStreamID`` finished."""
         self.goingAway = True
         for streamID, call in list(self.calls.items()):
             if lastStreamID is None or streamID > lastStreamID:
@@ -519,19 +577,26 @@ class _UpstreamConnection(Protocol):
         self.pool.connectionClosed(self)
 
     def callFinished(self, streamID: int):
-        """Called when both sides of a call's stream have ended."""
+        """Called when both sides of a call's stream have ended, or it was reset."""
         self.calls.pop(streamID, None)
-        self.pool.capacityChanged()
+        if self.goingAway:
+            if not self.calls and not self.closed:
+                self.transport.loseConnection()
+        else:
+            self.pool.capacityChanged()
 
 
 class _UpstreamPool:
     """The connections to one upstream, and the calls waiting for room on one of them."""
 
-    def __init__(self, host: str, port: int, reactor, connectTimeout: float):
+    def __init__(
+        self, host: str, port: int, reactor, connectTimeout: float, maxConnections: int = 100
+    ):
         self.host = host
         self.port = port
         self.reactor = reactor
         self.connectTimeout = connectTimeout
+        self.maxConnections = maxConnections
         self.connections: list[_UpstreamConnection] = []
         self.connecting: list[_UpstreamConnection] = []
         self.waiting: deque[_ForwardedCall] = deque()
@@ -548,11 +613,19 @@ class _UpstreamPool:
                 continue
             connection = next((c for c in self.connections if c.hasCapacity()), None)
             if connection is None:
-                if not self.connecting:
+                if self._mayConnect():
                     self._connect()
                 return
             self.waiting.popleft()
             call.upstreamReady(connection)
+
+    def _mayConnect(self) -> bool:
+        """Whether another connection would make room for waiting calls."""
+        if self.connecting or len(self.connections) >= self.maxConnections:
+            return False
+        # a connection without calls has no room because the upstream allows no streams at the moment, a new
+        # connection would get the same limit
+        return all(c.calls for c in self.connections)
 
     def _connect(self):
         protocol = _UpstreamConnection(self)
@@ -564,6 +637,15 @@ class _UpstreamPool:
     def _connectFailed(self, failure: Failure, protocol: _UpstreamConnection):
         if protocol in self.connecting:
             self.connecting.remove(protocol)
+        if self.connections:
+            # the waiting calls get room once calls on the existing connections finished
+            LOG.warning(
+                "could not open another connection to the gRPC upstream %s:%s: %s",
+                self.host,
+                self.port,
+                failure.getErrorMessage(),
+            )
+            return
         self._failWaiting(
             f"Upstream {self.host}:{self.port} unavailable: {failure.getErrorMessage()}"
         )
@@ -576,6 +658,11 @@ class _UpstreamPool:
     def connectionReady(self, connection: _UpstreamConnection):
         if connection in self.connecting:
             self.connecting.remove(connection)
+        if connection.conn.remote_settings.max_concurrent_streams == 0 and not self.connections:
+            # the upstream accepts no calls at all
+            self._failWaiting(f"Upstream {self.host}:{self.port} accepts no streams")
+            connection.transport.loseConnection()
+            return
         self.connections.append(connection)
         self._dispatch()
 
@@ -583,7 +670,8 @@ class _UpstreamPool:
         if connection in self.connecting:
             # lost before the upstream's SETTINGS arrived, retrying would likely fail the same way
             self.connecting.remove(connection)
-            self._failWaiting(f"Upstream {self.host}:{self.port} closed the connection")
+            if not self.connections:
+                self._failWaiting(f"Upstream {self.host}:{self.port} closed the connection")
             return
         if connection in self.connections:
             self.connections.remove(connection)

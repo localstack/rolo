@@ -20,7 +20,7 @@ import time
 import typing as t
 from collections import deque
 from io import BytesIO
-from queue import Empty, Queue
+from queue import Empty
 from urllib.parse import unquote_to_bytes
 
 import h2.config
@@ -33,7 +33,7 @@ import priority
 from twisted.internet.defer import Deferred
 from twisted.python import threadable
 from twisted.python.failure import Failure
-from twisted.web._http2 import H2Connection
+from twisted.web._http2 import _END_STREAM_SENTINEL, H2Connection
 
 from rolo.grpc.adapter import GrpcEnvironment, GrpcListener, GrpcStreamAdapter
 from rolo.grpc.errors import CallCancelledError
@@ -60,6 +60,8 @@ class TrailersH2Connection(h2.connection.H2Connection):
     """
 
     pendingTrailers: dict[int, RawHeaders]
+    grpcStreams: set[int]
+    """The streams of gRPC calls, which the server may end before the client ended the request."""
     windowSettingsChanged: bool
     """Set when the client changed its initial window size, which changes the send windows of all streams without a
     WINDOW_UPDATE frame."""
@@ -67,20 +69,36 @@ class TrailersH2Connection(h2.connection.H2Connection):
     def __init__(self, config: h2.config.H2Configuration):
         super().__init__(config=config)
         self.pendingTrailers = {}
+        self.grpcStreams = set()
         self.windowSettingsChanged = False
 
     def end_stream(self, stream_id: int) -> None:
+        # twisted's sending loop calls this without error handling, and stops for good on an error, which would
+        # leave every stream of the connection hanging
         trailers = self.pendingTrailers.pop(stream_id, None)
-        if trailers is None:
-            return super().end_stream(stream_id)
+        try:
+            if trailers is None:
+                super().end_stream(stream_id)
+            else:
+                self.send_headers(stream_id, trailers, end_stream=True)
+        except h2.exceptions.ProtocolError as e:
+            LOG.warning("could not end HTTP/2 stream %s: %s", stream_id, e)
+            self._resetQuietly(stream_id, ErrorCodes.INTERNAL_ERROR)
+            return
 
-        self.send_headers(stream_id, trailers, end_stream=True)
-        stream = self.streams.get(stream_id)
-        if stream is not None and not stream.closed:
-            # the client hasn't ended the request yet. like gRPC servers do, tell it to stop sending without an
-            # error (RFC 9113, section 8.1). this also makes h2 discard the data still in flight, which twisted
-            # couldn't deliver anymore once the stream is cleaned up.
-            self.reset_stream(stream_id, ErrorCodes.NO_ERROR)
+        if stream_id in self.grpcStreams:
+            stream = self.streams.get(stream_id)
+            if stream is not None and not stream.closed:
+                # the client hasn't ended the request yet. like gRPC servers do, tell it to stop sending without an
+                # error (RFC 9113, section 8.1). this also makes h2 discard the data still in flight, which twisted
+                # couldn't deliver anymore once the stream is cleaned up.
+                self._resetQuietly(stream_id, ErrorCodes.NO_ERROR)
+
+    def _resetQuietly(self, stream_id: int, error_code: int):
+        try:
+            self.reset_stream(stream_id, error_code)
+        except h2.exceptions.ProtocolError:
+            pass
 
     def receive_data(self, data):
         events = super().receive_data(data)
@@ -158,6 +176,7 @@ class GrpcH2Connection(H2Connection):
         streamID = event.stream_id
         stream = GrpcStream(streamID, self, event.headers)
         self.streams[streamID] = stream
+        self.conn.grpcStreams.add(streamID)
         cleanupCallback = Deferred()
         cleanupCallback.addCallback(stream.streamDone)
         self._streamCleanupCallbacks[streamID] = cleanupCallback
@@ -186,6 +205,14 @@ class GrpcH2Connection(H2Connection):
             stream.resetCode = event.error_code
         super()._requestAborted(event)
 
+    def _requestDone(self, streamID: int):
+        super()._requestDone(streamID)
+        # the data still queued for the stream was dropped, and no longer counts against the connection's window
+        # (see ``availableOutboundWindow``), which the client won't open by itself for data it never received
+        for stream in list(self.streams.values()):
+            if isinstance(stream, GrpcStream):
+                stream.windowUpdated()
+
     def endRequestWithTrailers(self, streamID: int, trailers: RawHeaders):
         """
         Ends the stream with the given trailers, once all data queued before was sent.
@@ -209,7 +236,8 @@ class GrpcH2Connection(H2Connection):
         self.conn.pendingTrailers.pop(streamID, None)
         try:
             self.conn.reset_stream(streamID, errorCode)
-        except h2.exceptions.StreamClosedError:
+        except h2.exceptions.ProtocolError:
+            # the stream or the connection is closed already
             pass
         stillActive = self._tryToWriteControlData()
         if stillActive:
@@ -236,6 +264,28 @@ class GrpcH2Connection(H2Connection):
             return
         self._tryToWriteControlData()
 
+    def availableOutboundWindow(self, streamID: int) -> int:
+        """
+        The number of bytes that can be queued for the stream right now, without exceeding the client's flow-control
+        windows. Unlike ``remainingOutboundWindow``, this accounts for the data queued for all streams against the
+        connection's window. Data queued beyond a window keeps twisted's sending loop spinning until the client
+        opens the window.
+
+        :param streamID: the ID of the stream
+        :return: the number of bytes
+        """
+        streamQueued = 0
+        totalQueued = 0
+        for queuedStreamID, queue in self._outboundStreamQueues.items():
+            queued = sum(len(chunk) for chunk in queue if chunk is not _END_STREAM_SENTINEL)
+            totalQueued += queued
+            if queuedStreamID == streamID:
+                streamQueued = queued
+        return min(
+            self.conn.local_flow_control_window(streamID) - streamQueued,
+            self.conn.outbound_flow_control_window - totalQueued,
+        )
+
     def isSecure(self) -> bool:
         """Returns whether the connection uses TLS."""
         try:
@@ -250,6 +300,59 @@ END_OF_REQUEST = object()
 
 STREAM_CLOSED = object()
 """Queued for the handler when the call ended, so a blocked ``receive`` wakes up."""
+
+
+class InboundBuffer:
+    """
+    The queue of a ``GrpcStream`` for its handler thread: ``(data, flowControlledLength)`` chunks and markers. Data
+    chunks queued one after another are joined, so the buffer holds no more than the stream's flow-control window,
+    however small the client's DATA frames are.
+    """
+
+    def __init__(self):
+        self._items = deque()
+        self._condition = threading.Condition()
+
+    def put(self, item):
+        with self._condition:
+            last = self._items[-1] if self._items else None
+            if isinstance(item, tuple) and isinstance(last, list):
+                if not isinstance(last[0], bytearray):
+                    last[0] = bytearray(last[0])
+                last[0] += item[0]
+                last[1] += item[1]
+            elif isinstance(item, tuple):
+                self._items.append(list(item))
+            else:
+                self._items.append(item)
+            self._condition.notify()
+
+    def get(self, timeout: float = None):
+        """Returns the next item, waiting at most ``timeout`` seconds for one, or raises ``queue.Empty``."""
+        with self._condition:
+            if not self._condition.wait_for(lambda: self._items, timeout):
+                raise Empty
+            return self._pop()
+
+    def get_nowait(self):
+        with self._condition:
+            if not self._items:
+                raise Empty
+            return self._pop()
+
+    def _pop(self):
+        item = self._items.popleft()
+        if isinstance(item, list):
+            data, flowControlledLength = item
+            return bytes(data) if isinstance(data, bytearray) else data, flowControlledLength
+        return item
+
+    def qsize(self) -> int:
+        return len(self._items)
+
+
+def _discard(item):
+    pass
 
 
 class GrpcStream:
@@ -268,7 +371,7 @@ class GrpcStream:
     streamID: int
     headers: RawHeaders
     """The request headers as received, pseudo-headers included."""
-    inbound: Queue
+    inbound: InboundBuffer
     """Data chunks with their flow-controlled length, and the ``END_OF_REQUEST`` and ``STREAM_CLOSED`` markers, for
     the handler thread."""
     headersSent: bool
@@ -294,7 +397,7 @@ class GrpcStream:
     def __init__(self, streamID: int, connection: GrpcH2Connection, headers):
         self.streamID = streamID
         self.headers = [(bytes(name), bytes(value)) for name, value in headers]
-        self.inbound = Queue()
+        self.inbound = InboundBuffer()
         self.headersSent = False
         self.ended = False
         self.closed = False
@@ -403,6 +506,11 @@ class GrpcStream:
         if self.ended or self.closed:
             # no one reads anymore
             return
+        if not data:
+            # an empty frame, maybe with padding: there's nothing for the handler, but it may count against the
+            # stream's window
+            self.dataConsumed(flowControlledLength)
+            return
         self._deliver((data, flowControlledLength))
 
     def requestComplete(self):
@@ -429,6 +537,7 @@ class GrpcStream:
         self.closed = True
         self._cancelDeadline()
         self._conn.conn.pendingTrailers.pop(self.streamID, None)
+        self._conn.conn.grpcStreams.discard(self.streamID)
         if not self.ended and self.cancelCode is None:
             self.cancelCode = StatusCode.CANCELLED
         self._wakeUp()
@@ -442,10 +551,17 @@ class GrpcStream:
 
     def _deliver(self, item):
         """Hands inbound data and markers to the handler thread, or to the reactor-level consumer."""
-        if self._consumer is not None:
-            self._consumer(item)
-        else:
+        consumer = self._consumer
+        if consumer is None:
             self.inbound.put(item)
+            return
+        try:
+            consumer(item)
+        except Exception:
+            # this runs in the connection's ``dataReceived``: an error there would drop the whole connection
+            LOG.exception("error in the consumer of gRPC stream %s", self.streamID)
+            self._consumer = _discard
+            self.reset(ErrorCodes.INTERNAL_ERROR)
 
     def takeOver(self, consumer: t.Callable[[t.Any], None]):
         """
@@ -500,6 +616,12 @@ class GrpcStream:
             self._conn.conn.send_headers(self.streamID, headers)
         except h2.exceptions.StreamClosedError as e:
             raise CallCancelledError(StatusCode.CANCELLED, "Stream closed") from e
+        except h2.exceptions.ProtocolError as e:
+            # the connection is closing (like after an idle timeout), or h2 rejected the headers halfway through
+            # encoding them, after the checks of ``validate_headers``. its HPACK state can't be trusted anymore then.
+            LOG.warning("closing HTTP/2 connection after error sending headers: %s", e)
+            self._conn.transport.loseConnection()
+            raise CallCancelledError(StatusCode.CANCELLED, f"Connection closed: {e}") from e
         self.headersSent = True
         self.responseHeaders = headers
         self._conn._tryToWriteControlData()
@@ -523,7 +645,7 @@ class GrpcStream:
             return
         view, d = self._pendingWrite
         try:
-            window = self._conn.remainingOutboundWindow(self.streamID)
+            window = self._conn.availableOutboundWindow(self.streamID)
         except h2.exceptions.ProtocolError:
             # h2 has closed the stream, the connection cleans it up right after
             return
@@ -699,14 +821,28 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
     def enforce_deadline(self, value: bool):
         self._stream.enforceDeadline = value
 
-    def _mustScheduleInReactor(self) -> bool:
-        # without a running reactor, there's no reactor thread to race with
-        return self._reactor.running and not threadable.isInIOThread()
+    def _mode(self) -> str:
+        """
+        How to call into the reactor-side stream from the current thread:
+
+        * ``direct``: this is the reactor thread, or no reactor ever ran, so there's no reactor thread to race with.
+        * ``schedule``: the reactor runs in another thread, which has to make the call.
+        * ``stopped``: the reactor ran in another thread, and stopped or is shutting down. During shutdown, the
+          reactor thread still disconnects all connections, so calling directly would race with it.
+        """
+        if threadable.isInIOThread():
+            return "direct"
+        if self._reactor.running:
+            return "schedule"
+        if threadable.ioThread is None:
+            return "direct"
+        return "stopped"
 
     def _callFromThread(self, f: t.Callable, *args):
-        if self._mustScheduleInReactor():
+        mode = self._mode()
+        if mode == "schedule":
             self._reactor.callFromThread(f, *args)
-        else:
+        elif mode == "direct":
             f(*args)
 
     def _blockingCall(self, f: t.Callable, *args):
@@ -714,8 +850,11 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
         Like ``blockingCallFromThread``, but gives up when the reactor stops, which would otherwise leave the thread
         waiting forever.
         """
-        if not self._mustScheduleInReactor():
+        mode = self._mode()
+        if mode == "direct":
             return self._callDirectly(f, *args)
+        if mode == "stopped":
+            raise CallCancelledError(StatusCode.CANCELLED, "Server shut down")
 
         done = threading.Event()
         outcome = []
@@ -737,7 +876,7 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
 
         self._reactor.callFromThread(_run)
         while not done.wait(0.5):
-            if not self._reactor.running:
+            if self._mode() == "stopped":
                 raise CallCancelledError(StatusCode.CANCELLED, "Server shut down")
         result = outcome[0]
         if isinstance(result, Failure):
@@ -766,10 +905,7 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
             return None
 
         self.received = True
-        try:
-            item = stream.inbound.get(timeout=timeout)
-        except Empty as e:
-            raise TimeoutError(f"no data received from the gRPC client within {timeout}s") from e
+        item = self._get(timeout)
 
         if item is END_OF_REQUEST:
             self._requestEnded = True
@@ -784,6 +920,20 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
         data, flowControlledLength = item
         self._callFromThread(stream.dataConsumed, flowControlledLength)
         return data
+
+    def _get(self, timeout: float | None):
+        """Waits for the next inbound item, and gives up when the reactor stops."""
+        end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            wait = 0.5 if end is None else min(0.5, max(0.0, end - time.monotonic()))
+            try:
+                return self._stream.inbound.get(timeout=wait)
+            except Empty:
+                pass
+            if end is not None and time.monotonic() >= end:
+                raise TimeoutError(f"no data received from the gRPC client within {timeout}s")
+            if self._mode() == "stopped":
+                raise CallCancelledError(StatusCode.CANCELLED, "Server shut down")
 
     def send_headers(self, headers: RawHeaders):
         self._blockingCall(self._stream.sendHeaders, validate_headers(headers))
@@ -802,4 +952,8 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
             pass
 
     def add_done_callback(self, fn: t.Callable[[], None]):
+        if self._mode() == "stopped":
+            # the call is over, and the threadpool that would run the callback is stopping
+            _callSafely(fn)
+            return
         self._callFromThread(self._stream.addDoneCallback, fn)

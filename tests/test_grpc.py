@@ -155,17 +155,38 @@ def test_validate_headers():
         (b":status", b"200"),
         (b"x-key", b"value"),
     ]
-    assert validate_headers([(b"te", b"trailers")]) == [(b"te", b"trailers")]
-    for headers in (
-        [(b"X-Key", b"value")],
+    assert validate_headers([(b"grpc-status", b"0"), (b"te", b"trailers")], trailers=True) == [
+        (b"grpc-status", b"0"),
+        (b"te", b"trailers"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [(b":status", b"200"), (b"X-Key", b"value")],
         [(b"x-key", b"value"), (b":status", b"200")],
-        [(b"connection", b"keep-alive")],
-        [(b"te", b"gzip")],
-        [(b"x-key", b"a\r\nb")],
-        [(b"", b"value")],
-    ):
-        with pytest.raises(ValueError):
-            validate_headers(headers)
+        [(b":status", b"200"), (b"connection", b"keep-alive")],
+        [(b":status", b"200"), (b"te", b"gzip")],
+        [(b":status", b"200"), (b"x-key", b"a\r\nb")],
+        [(b":status", b"200"), (b"x-key", b" padded")],
+        [(b":status", b"200"), (b"", b"value")],
+        [(b":status", b"200"), (b"x key", b"value")],
+        [(b":status", b"200"), (b"x:key", b"value")],
+        # response headers need exactly one valid :status, and no other pseudo-headers
+        [(b"content-type", b"application/grpc")],
+        [(b":status", b"200"), (b":status", b"200")],
+        [(b":status", b"200"), (b":path", b"/")],
+        [(b":status", b"200"), (b":custom", b"value")],
+        [(b":status", b"ok")],
+    ],
+)
+def test_validate_headers_invalid(headers):
+    with pytest.raises(ValueError):
+        validate_headers(headers)
+
+
+def test_validate_trailers_invalid():
     with pytest.raises(ValueError):
         validate_headers([(b":status", b"200")], trailers=True)
 

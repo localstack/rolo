@@ -936,6 +936,120 @@ class TestPassthrough:
         assert (b"grpc-status", b"0") in response.headers
 
 
+class TestRobustness:
+    def test_headers_without_status_are_rejected(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """h2 checks some header rules only after it encoded the block, which would corrupt the HPACK state of the
+        connection, so such blocks are rejected before."""
+        errors = []
+
+        @route("/test.Robust/NoStatus", methods=["GRPC"])
+        def no_status(request: GrpcRequest):
+            for headers in (
+                [(b"content-type", b"application/grpc"), (b"x-value", b"v" * 50)],
+                [(b":status", b"200"), (b":path", b"/")],
+            ):
+                with pytest.raises(ValueError) as e:
+                    request.grpc_stream.send_headers(headers)
+                errors.append(e.value)
+            with pytest.raises(ValueError):
+                request.grpc_stream.send_trailers([(b"grpc-status", b"0")])
+            request.call.finish(StatusCode.OK)
+
+        @route("/test.Robust/Ok", methods=["GRPC"])
+        def ok(request: GrpcRequest):
+            request.call.send(b"fine")
+
+        router.add([no_status, ok])
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Robust/NoStatus", end_stream=True)
+        assert (b"grpc-status", b"0") in client.response(stream_id).headers
+        stream_id = client.start(b"/test.Robust/Ok", end_stream=True)
+        response = client.response(stream_id)
+
+        assert len(errors) == 2
+        assert response.data == encode_message(b"fine")
+
+    def test_empty_data_frames_are_not_buffered(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        streams = []
+        release = threading.Event()
+
+        @route("/test.Robust/Slow", methods=["GRPC"])
+        def slow(request: GrpcRequest):
+            streams.append(request.grpc_stream._stream)
+            release.wait(10)
+            request.call.finish()
+
+        router.add(slow)
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Robust/Slow")
+        for _ in range(100):
+            for _ in range(1000):
+                client.conn.send_data(stream_id, b"")
+            # tiny frames are joined
+            client.conn.send_data(stream_id, b"x")
+            client._flush()
+        time.sleep(0.5)
+        queued = streams[0].inbound.qsize()
+        release.set()
+
+        assert queued <= 1
+
+    def test_no_data_queued_beyond_connection_window(
+        self, serve_twisted_tcp_server, raw_client, router, gateway, monkeypatch
+    ):
+        """Data queued beyond the client's connection window would keep twisted's sending loop spinning."""
+        calls = []
+        send = GrpcH2Connection._sendPrioritisedData
+
+        def counting(self, *args):
+            calls.append(1)
+            return send(self, *args)
+
+        monkeypatch.setattr(GrpcH2Connection, "_sendPrioritisedData", counting)
+
+        @route("/test.Robust/Big", methods=["GRPC"])
+        def big(request: GrpcRequest):
+            request.call.send(b"x" * 200_000)
+            request.call.finish()
+
+        router.add(big)
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+        # the client doesn't open its windows for now
+        client.acknowledge = False
+        streams = [client.start(b"/test.Robust/Big", end_stream=True) for _ in range(2)]
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            try:
+                client.read(0.1)
+            except TimeoutError:
+                pass
+        calls.clear()
+        time.sleep(1)
+
+        assert len(calls) < 100
+
+        # the data still arrives once the client opens its windows
+        client.acknowledge = True
+        for stream_id in streams:
+            for event in client.events[stream_id]:
+                if isinstance(event, h2.events.DataReceived):
+                    client.conn.acknowledge_received_data(event.flow_controlled_length, stream_id)
+        client._flush()
+        for stream_id in streams:
+            response = client.response(stream_id, timeout=10)
+            assert response.data == encode_message(b"x" * 200_000)
+            assert response.trailers == [(b"grpc-status", b"0")]
+
+
 class TestMixedConnection:
     def test_grpc_and_http_on_one_connection(
         self, serve_twisted_tcp_server, raw_client, router, gateway
@@ -1091,6 +1205,20 @@ def test_twisted_http2_internals():
     assert "H2Stream(" in inspect.getsource(H2Connection._requestReceived)
     # the stream reset event carries the client's error code
     assert "error_code" in inspect.getsource(H2Connection._requestAborted)
+
+    # GrpcH2Connection.availableOutboundWindow counts the data twisted queued, up to the end of stream marker
+    assert hasattr(_http2, "_END_STREAM_SENTINEL")
+    assert isinstance(connection.conn.outbound_flow_control_window, int)
+    assert callable(H2Connection._sendPrioritisedData)
+
+    # the proxy's upstream connection keeps h2 open after a GOAWAY (_DrainingStateMachine), and keeps the frames
+    # not sent yet, which h2 drops in ``_receive_goaway_frame``
+    transitions = h2.connection.H2ConnectionStateMachine._transitions
+    goaway = (h2.connection.ConnectionState.CLIENT_OPEN, h2.connection.ConnectionInputs.RECV_GOAWAY)
+    assert goaway in transitions
+    goaway_source = inspect.getsource(h2.connection.H2Connection._receive_goaway_frame)
+    assert "self.clear_outbound_data_buffer()" in goaway_source
+    assert "self.state_machine.process_input" in goaway_source
 
     # the ALPN switch to HTTP/2 that PriorKnowledgeHTTPChannelProtocol takes over
     generic_source = inspect.getsource(twisted_http._GenericHTTPChannelProtocol.dataReceived)

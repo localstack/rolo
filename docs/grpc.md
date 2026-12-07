@@ -87,7 +87,7 @@ reach the client.
 ## Passthrough
 
 `GrpcRequest.grpc_stream` gives access to the HTTP/2 stream itself, which lets a proxy forward a call verbatim:
-`headers` are the request headers as received, `receive()` returns the DATA chunks as they arrive, and
+`headers` are the request headers as received, `receive()` returns the request body in chunks as it arrives, and
 `send_headers`, `send_data`, `send_trailers` and `reset` send exactly what you give them.
 Use either the call or the stream for a call, not both.
 

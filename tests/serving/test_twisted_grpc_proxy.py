@@ -9,7 +9,9 @@ import grpc
 import h2.config
 import h2.connection
 import h2.events
+import h2.settings
 import pytest
+from hyperframe.frame import GoAwayFrame
 
 from rolo import Request, Router, route
 from rolo.gateway import Gateway
@@ -517,3 +519,254 @@ class TestConnections:
         servicer.release.set()
         for future in futures:
             future.result()
+
+
+class ScriptedUpstream:
+    """
+    An HTTP/2 server for scenarios grpcio can't produce. ``on_event(upstream, conn, sock, event)`` is called for each
+    h2 event. ``goAway`` sends a GOAWAY frame without telling h2, which would refuse to send anything after it.
+    """
+
+    def __init__(self, on_event, settings: dict = None):
+        self.on_event = on_event
+        self.settings = settings
+        self.port = get_random_tcp_port()
+        self.sock = socket.create_server(("127.0.0.1", self.port), backlog=100)
+        self.connections = 0
+        self.closed_connections = 0
+        self.events = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                connection, _ = self.sock.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self._handle, args=(connection,), daemon=True).start()
+
+    def _handle(self, sock: socket.socket):
+        conn = h2.connection.H2Connection(
+            h2.config.H2Configuration(client_side=False, header_encoding=None)
+        )
+        if self.settings:
+            conn.local_settings = h2.settings.Settings(client=False, initial_values=self.settings)
+        conn.initiate_connection()
+        sock.sendall(conn.data_to_send())
+        with sock:
+            try:
+                while data := sock.recv(65535):
+                    for event in conn.receive_data(data):
+                        self.events.append(event)
+                        if isinstance(event, h2.events.DataReceived):
+                            conn.acknowledge_received_data(
+                                event.flow_controlled_length, event.stream_id
+                            )
+                        self.on_event(self, conn, sock, event)
+                    sock.sendall(conn.data_to_send())
+            except OSError:
+                pass
+        self.closed_connections += 1
+
+    @staticmethod
+    def goAway(sock: socket.socket, last_stream_id: int):
+        frame = GoAwayFrame(0)
+        frame.last_stream_id = last_stream_id
+        frame.error_code = 0
+        sock.sendall(frame.serialize())
+
+    def close(self):
+        self.sock.close()
+
+
+GRPC_RESPONSE_HEADERS = [(b":status", b"200"), (b"content-type", b"application/grpc")]
+
+
+@pytest.fixture
+def scripted_upstream():
+    upstreams = []
+
+    def _start(on_event, settings: dict = None) -> ScriptedUpstream:
+        upstream = ScriptedUpstream(on_event, settings)
+        upstreams.append(upstream)
+        return upstream
+
+    yield _start
+
+    for _upstream in upstreams:
+        _upstream.close()
+
+
+def _ping(client: RawH2Client) -> bool:
+    """Whether the server answers a PING, which tells the connection is still alive."""
+    client.conn.ping(b"12345678")
+    client._flush()
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        try:
+            client.read(1)
+        except (ConnectionError, OSError):
+            return False
+        if any(isinstance(e, h2.events.PingAckReceived) for e in client.events[0]):
+            return True
+    return False
+
+
+class TestUpstreamBehaviour:
+    def test_response_without_trailers_while_client_streams(
+        self, scripted_upstream, serve_proxy, raw_client
+    ):
+        """The upstream ends its response without trailers while the client keeps sending: the client's data
+        still in flight must not break its connection."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_data(event.stream_id, encode_message(b"bye"), end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/ClientStreaming")
+        client.send(stream_id, encode_message(b"one"))
+        time.sleep(0.3)
+        # the client hasn't read the end of the response yet, so it still sends
+        client.send(stream_id, encode_message(b"two"))
+        response = client.response(stream_id)
+
+        assert response.data == encode_message(b"bye")
+        assert any(isinstance(e, h2.events.StreamEnded) for e in response.events)
+        assert _ping(client)
+
+    def test_goaway_lets_calls_in_flight_finish(self, scripted_upstream, serve_proxy, raw_client):
+        """A graceful GOAWAY lets the calls in flight finish on the connection, and new calls get a new one."""
+
+        went_away = []
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.StreamEnded) and not went_away:
+                # the first call, on the first connection
+                went_away.append(True)
+                conn.send_headers(1, GRPC_RESPONSE_HEADERS)
+                sock.sendall(conn.data_to_send())
+                upstream.goAway(sock, last_stream_id=1)
+                time.sleep(0.2)
+                conn.send_data(1, encode_message(b"result"))
+                conn.send_headers(1, [(b"grpc-status", b"0")], end_stream=True)
+            elif isinstance(event, h2.events.StreamEnded):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, encode_message(b"request"), end_stream=True)
+        response = client.response(stream_id)
+
+        assert response.data == encode_message(b"result")
+        assert response.trailers == [(b"grpc-status", b"0")]
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, encode_message(b"request"), end_stream=True)
+        response = client.response(stream_id)
+
+        assert response.trailers == [(b"grpc-status", b"0")]
+        assert upstream.connections == 2
+        # the proxy closed the connection that went away once its last call finished
+        deadline = time.monotonic() + 3
+        while upstream.closed_connections < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert upstream.closed_connections == 1
+        assert _ping(client)
+
+    def test_client_data_after_goaway(self, scripted_upstream, serve_proxy, raw_client):
+        received = []
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                sock.sendall(conn.data_to_send())
+                upstream.goAway(sock, last_stream_id=event.stream_id)
+            elif isinstance(event, h2.events.DataReceived):
+                received.append(event.data)
+            elif isinstance(event, h2.events.StreamEnded):
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/ClientStreaming")
+        client.send(stream_id, encode_message(b"one"))
+        time.sleep(0.3)
+        client.send(stream_id, encode_message(b"two"), end_stream=True)
+        response = client.response(stream_id)
+
+        assert response.trailers == [(b"grpc-status", b"0")]
+        assert b"".join(received) == encode_message(b"one") + encode_message(b"two")
+        assert _ping(client)
+
+    def test_upstream_accepting_no_streams(self, scripted_upstream, serve_proxy, raw_client):
+        upstream = scripted_upstream(
+            lambda *args: None, {h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 0}
+        )
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary", end_stream=True)
+        response = client.response(stream_id)
+
+        assert (b"grpc-status", b"14") in response.headers
+        time.sleep(0.5)
+        assert upstream.connections == 1
+
+    def test_no_error_reset_after_upstream_trailers(
+        self, scripted_upstream, serve_proxy, raw_client
+    ):
+        """When the upstream ends the call before the client ended the request, the proxy ends the upstream stream
+        with NO_ERROR, not as cancelled."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/ClientStreaming")
+        client.send(stream_id, encode_message(b"one"))
+        response = client.response(stream_id)
+        time.sleep(0.3)
+
+        assert response.trailers == [(b"grpc-status", b"0")]
+        resets = [e.error_code for e in upstream.events if isinstance(e, h2.events.StreamReset)]
+        assert resets == [0]
+
+    def test_client_reset_code_is_forwarded(self, scripted_upstream, serve_proxy, raw_client):
+        reset = threading.Event()
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+            elif isinstance(event, h2.events.StreamReset):
+                reset.set()
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Bidi")
+        while not any(isinstance(e, h2.events.ResponseReceived) for e in client.events[stream_id]):
+            client.read()
+        client.conn.reset_stream(stream_id, error_code=0x5)
+        client._flush()
+
+        _wait(reset)
+        resets = [e.error_code for e in upstream.events if isinstance(e, h2.events.StreamReset)]
+        assert resets == [0x5]

@@ -254,26 +254,38 @@ def validate_headers(
     headers: t.Iterable[tuple[bytes, bytes]], trailers: bool = False
 ) -> RawHeaders:
     """
-    Checks an outgoing HTTP/2 header block before it is handed to the HTTP/2 implementation. Encoding an invalid block
-    can fail halfway, which corrupts the HPACK state of the whole connection, so the checks happen beforehand.
+    Checks an outgoing HTTP/2 response header block before it is handed to the HTTP/2 implementation, with the rules
+    of RFC 9113 that ``h2`` enforces. ``h2`` checks some of them only after it encoded the block, which updates the
+    HPACK state of the whole connection, so an invalid block has to be rejected beforehand.
 
     :param headers: the header block, names and values as ``bytes`` or ``str``
-    :param trailers: whether the block is sent after the response headers, where pseudo-headers are not allowed
+    :param trailers: whether the block is sent after the response headers, where pseudo-headers are not allowed.
+        Otherwise, the block are response headers, or a Trailers-Only response, which need a ``:status``.
     :return: the header block as a list of bytes tuples
     :raises ValueError: if the header block is invalid
     """
     result = []
     regular_seen = False
+    status_seen = False
     for name, value in headers:
         name, value = _validate_header(name, value)
         if name.startswith(b":"):
             if trailers:
                 raise ValueError(f"pseudo-header {name!r} is not allowed in trailers")
+            if name != b":status":
+                raise ValueError(f"pseudo-header {name!r} is not allowed in a response")
+            if status_seen:
+                raise ValueError("duplicate pseudo-header ':status'")
             if regular_seen:
                 raise ValueError(f"pseudo-header {name!r} after regular headers")
+            if len(value) != 3 or not value.isdigit():
+                raise ValueError(f"invalid ':status' {value!r}")
+            status_seen = True
         else:
             regular_seen = True
         result.append((name, value))
+    if not trailers and not status_seen:
+        raise ValueError("response headers need a ':status' pseudo-header")
     return result
 
 
@@ -284,12 +296,17 @@ def _validate_header(name: bytes | str, value: bytes | str) -> tuple[bytes, byte
         value = value.encode("latin-1")
     if not isinstance(name, bytes) or not isinstance(value, bytes):
         raise ValueError(f"header names and values must be bytes or str: {name!r}: {value!r}")
-    if not name or name != name.lower():
-        raise ValueError(f"invalid header name {name!r}, HTTP/2 header names must be lowercase")
-    if any(c in name for c in b" \t\r\n\x00") or b":" in name[1:]:
+    # RFC 9113, section 8.2.1
+    if not name or any(c <= 0x20 or 0x41 <= c <= 0x5A or c >= 0x7F for c in name):
+        raise ValueError(
+            f"invalid header name {name!r}, HTTP/2 header names are lowercase and visible ASCII"
+        )
+    if b":" in name[1:]:
         raise ValueError(f"invalid header name {name!r}")
     if any(c in value for c in b"\r\n\x00"):
         raise ValueError(f"invalid value of header {name!r}")
+    if value[:1] in (b" ", b"\t") or value[-1:] in (b" ", b"\t"):
+        raise ValueError(f"value of header {name!r} is surrounded by whitespace")
     if name in _CONNECTION_SPECIFIC_HEADERS or (name == b"te" and value != b"trailers"):
         raise ValueError(f"connection-specific header {name!r} is not allowed in HTTP/2")
     return name, value

@@ -4,7 +4,7 @@ import typing as t
 from werkzeug.exceptions import HTTPException
 
 from ..grpc.errors import GrpcError
-from ..grpc.request import GrpcRequest, status_for_http_error
+from ..grpc.request import GrpcRequest, finish_call, status_for_http_error
 from ..grpc.status import StatusCode
 from ..request import Request
 from ..response import Response
@@ -120,22 +120,21 @@ class Gateway:
 
         chain.handle(context, response)
 
-        call = request.call
-        if call.done or request.grpc_stream.handed_off:
+        if request.call.done or request.grpc_stream.handed_off:
             return
 
         if errors:
             error = errors[-1]
             if isinstance(error, GrpcError):
-                call.finish(error.code, error.details, error.trailing_metadata)
+                finish_call(request, error.code, error.details, error.trailing_metadata)
             elif isinstance(error, HTTPException):
-                call.finish(*status_for_http_error(request, error.code, error.description))
+                finish_call(request, *status_for_http_error(request, error.code, error.description))
             else:
-                call.finish(StatusCode.UNKNOWN, f"Exception calling application: {error}")
+                finish_call(request, StatusCode.UNKNOWN, f"Exception calling application: {error}")
         elif not response.status_code:
-            call.finish(StatusCode.UNIMPLEMENTED, f"Method not found: {request.path}")
+            finish_call(request, StatusCode.UNIMPLEMENTED, f"Method not found: {request.path}")
         elif 200 <= response.status_code < 300:
-            call.finish(StatusCode.OK)
+            finish_call(request, StatusCode.OK)
         else:
             details = response.get_data(as_text=True)[:1024] or response.status
-            call.finish(*status_for_http_error(request, response.status_code, details))
+            finish_call(request, *status_for_http_error(request, response.status_code, details))

@@ -75,7 +75,8 @@ class GrpcStreamAdapter:
 
     def receive(self, timeout: float = None) -> bytes | None:
         """
-        Waits for the next chunk of the request body. The chunks are DATA frames as received, not gRPC messages.
+        Waits for the next chunk of the request body. The chunks are the data of DATA frames as received, where frames
+        that arrived while no one received are joined, not gRPC messages.
         Receiving a chunk opens the flow-control window for the client to send more.
 
         :param timeout: the maximum number of seconds to wait

@@ -130,14 +130,14 @@ class GrpcRequest(_SansIORequest):
                 # the client is gone, there's no one to send a status to
                 pass
             except GrpcError as e:
-                _finish_safely(request, e.code, e.details, e.trailing_metadata)
+                finish_call(request, e.code, e.details, e.trailing_metadata)
             except HTTPException as e:
-                _finish_safely(request, *status_for_http_error(request, e.code, e.description))
+                finish_call(request, *status_for_http_error(request, e.code, e.description))
             except Exception as e:
                 LOG.exception("exception while handling gRPC call %s", request.path)
-                _finish_safely(request, StatusCode.UNKNOWN, f"Exception calling application: {e}")
+                finish_call(request, StatusCode.UNKNOWN, f"Exception calling application: {e}")
             finally:
-                _finish_safely(request, StatusCode.OK)
+                finish_call(request, StatusCode.OK)
 
         return application
 
@@ -161,13 +161,16 @@ def status_for_http_error(
     return from_http_status(status_code), details
 
 
-def _finish_safely(
+def finish_call(
     request: GrpcRequest,
     code: StatusCode,
     details: str | None = None,
     trailing_metadata: Metadata | None = None,
 ):
-    """Finishes the call unless it has ended already, or the stream was handed off to someone else."""
+    """
+    Finishes the call with the given status, unless it has ended already, or the stream was handed off. Invalid
+    trailing metadata ends the call with ``INTERNAL`` instead, and errors are logged rather than raised.
+    """
     if request.call.done or getattr(request.grpc_stream, "handed_off", False):
         return
     try:
