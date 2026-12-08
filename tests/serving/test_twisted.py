@@ -11,6 +11,7 @@ import time
 import h2.config
 import h2.connection
 import h2.events
+import h2.settings
 import httpx
 import pytest
 import requests
@@ -27,6 +28,7 @@ from twisted.internet.testing import StringTransport
 from twisted.protocols.tls import TLSMemoryBIOFactory
 from twisted.python.failure import Failure
 from twisted.web._http2 import H2Connection
+from twisted.web.http import Request as TwistedHTTPRequest
 from twisted.web.http_headers import Headers as TwistedHeaders
 from twisted.web.server import Site
 from wsproto import ConnectionType, WSConnection, events
@@ -49,6 +51,7 @@ from rolo.serving.twisted import (
     WebSocketChannel,
     WebsocketResourceDecorator,
 )
+from rolo.serving.twisted_h2 import ClampedWindowH2Connection, RoloH2Connection
 from rolo.testing.pytest import _ServerInfo, get_random_tcp_port, wait_server_is_up
 from rolo.websocket import WebSocketListener, WebSocketRequest
 from rolo.websocket.adapter import CreateConnection, TextMessage
@@ -451,12 +454,12 @@ def test_http2_with_httpx(serve_twisted_gateway, serve_twisted_tls_server, tls):
 
 
 def _connect_protocol(
-    gateway: Gateway,
+    gateway: Gateway, transport: StringTransport | None = None
 ) -> tuple[PriorKnowledgeHTTPChannelProtocol, StringTransport]:
     protocol = TwistedGateway(gateway).buildProtocol(IPv4Address("TCP", "127.0.0.1", 12345))
     # schedule the channels' timeouts on a fake clock instead of the reactor running in another thread
     protocol.callLater = Clock().callLater
-    transport = StringTransport()
+    transport = transport or StringTransport()
     protocol.makeConnection(transport)
     return protocol, transport
 
@@ -485,6 +488,103 @@ def test_http1_request_starting_like_http2_preface(protocol_gateway):
         assert isinstance(protocol._channel, HeaderPreservingHTTPChannel)
     finally:
         protocol.connectionLost(Failure(ConnectionDone()))
+
+
+class _AlpnTransport(StringTransport):
+    """A transport on which ALPN negotiated ``h2``, like twisted's TLS transport."""
+
+    negotiatedProtocol = b"h2"
+
+
+@pytest.mark.parametrize("alpn", [True, False], ids=["alpn", "prior-knowledge"])
+def test_http2_connections_are_rolo_connections(protocol_gateway, alpn):
+    protocol, _ = _connect_protocol(protocol_gateway, _AlpnTransport() if alpn else None)
+    try:
+        protocol.dataReceived(H2_PREFACE)
+
+        assert isinstance(protocol._channel, RoloH2Connection)
+        assert isinstance(protocol._channel.conn, ClampedWindowH2Connection)
+    finally:
+        protocol.connectionLost(Failure(ConnectionDone()))
+
+
+def test_http2_window_shrinks_below_data_in_flight():
+    """
+    A client that lowers its SETTINGS_INITIAL_WINDOW_SIZE while response data is queued can make a stream's window
+    negative. twisted's sending loop then tried to send more than the window allowed, and stopped for good on h2's
+    FlowControlError, for every stream of the connection. The loop sends one frame per reactor iteration, so this
+    runs it one iteration at a time on a fake clock.
+    """
+    clock = Clock()
+    connection = RoloH2Connection(reactor=clock)
+    connection.requestFactory = TwistedHTTPRequest
+    transport = StringTransport()
+    connection.makeConnection(transport)
+
+    client = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=True, header_encoding=None)
+    )
+    client.initiate_connection()
+    # a request that doesn't end, so twisted doesn't render it: the test writes the response itself
+    request_headers = [
+        (b":method", b"POST"),
+        (b":scheme", b"http"),
+        (b":path", b"/upload"),
+        (b":authority", b"localhost"),
+    ]
+    client.send_headers(1, request_headers)
+    connection.dataReceived(client.data_to_send())
+    received = []
+
+    def exchange():
+        for event in client.receive_data(transport.value()):
+            if isinstance(event, h2.events.DataReceived):
+                received.append(event.data)
+        transport.clear()
+        connection.dataReceived(client.data_to_send())
+
+    exchange()
+
+    connection.writeHeaders(b"HTTP/2", b"200", b"OK", [], 1)
+    # fits the client's window of 64 KiB, but takes the loop a few iterations to send
+    connection.writeDataToStream(1, b"x" * 60_000)
+    _run_sending_loop(connection, clock, iterations=1)
+    assert connection._outboundStreamQueues[1]
+
+    client.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 10_000})
+    connection.dataReceived(client.data_to_send())
+
+    # more was sent than the new initial window size allows, so h2's window is negative
+    assert h2.connection.H2Connection.local_flow_control_window(connection.conn, 1) < 0
+    _run_sending_loop(connection, clock, iterations=3)
+    assert connection._outboundStreamQueues[1]
+
+    # the loop is still running, and sends the rest once the client opens the window
+    exchange()
+    client.increment_flow_control_window(100_000, stream_id=1)
+    client.increment_flow_control_window(100_000)
+    connection.dataReceived(client.data_to_send())
+    _run_sending_loop(connection, clock, iterations=10)
+    exchange()
+
+    assert not connection._outboundStreamQueues[1]
+    assert b"".join(received) == b"x" * 60_000
+
+
+def _run_sending_loop(connection: H2Connection, clock: Clock, iterations: int):
+    """
+    Runs the given number of iterations of twisted's sending loop, which schedules its next iteration on the clock.
+    ``Clock.advance`` would run the iterations it schedules right away, without end while the loop waits for a window.
+    """
+    for _ in range(iterations):
+        calls = [c for c in clock.getDelayedCalls() if c.func == connection._sendPrioritisedData]
+        if not calls:
+            # the loop waits for data to send
+            return
+        call = calls[0]
+        func, args, kwargs = call.func, call.args, call.kw
+        call.cancel()
+        func(*args, **kwargs)
 
 
 @pytest.mark.parametrize("tls", [True, False], ids=["tls", "cleartext"])
