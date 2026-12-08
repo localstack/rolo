@@ -65,8 +65,8 @@ server streaming, client streaming, and bidirectional streaming.
 
 Metadata is a list of `(key, value)` tuples. The values of keys ending with `-bin` are bytes, all others are strings.
 
-Blocking operations raise a `CallCancelledError` when the client cancels the call, the connection is lost, or the
-deadline expires.
+Blocking operations raise a `CallCancelledError` when the client cancels the call, the connection is lost, the
+deadline expires, or the server shuts down (see "Threads" below).
 
 One thread can receive messages while another one sends, which is what bidirectional streaming needs.
 The call must never be used from the Twisted reactor thread.
@@ -154,9 +154,10 @@ Each gRPC call runs in a thread of the reactor's threadpool for its whole lifeti
 handed over to a `GrpcStreamProxy`.
 Long-lived streaming calls therefore count against the size of the threadpool.
 
-Blocking operations of a call, like `receive()`, only give up when the client ends the call, the connection is lost,
-the deadline expires, or the reactor stops.
-A server that stops the reactor's threadpool before the reactor, to let the requests in flight finish, therefore waits
-for a handler blocked in `receive()` until the threadpool's stop gives up on its thread, or forever if it has no
-timeout.
-Once the reactor stops, the call is cancelled and the handler's thread ends.
+A server that shuts down may stop the reactor's threadpool before the reactor, to let the requests in flight finish,
+and wait for the threadpool's threads.
+A call whose handler waits for the client, in `receive()` or in `send()` while the client doesn't read, would hold up
+that wait.
+So once the threadpool is being stopped, such a call ends within half a second of waiting, with an `UNAVAILABLE`
+status (or a reset, if response data is still queued), and the blocking operation raises a `CallCancelledError`.
+Calls that don't wait for the client finish as usual.

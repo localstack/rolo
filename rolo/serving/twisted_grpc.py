@@ -403,12 +403,13 @@ class GrpcStream:
     the handler thread."""
     headersSent: bool
     ended: bool
-    """Whether the call was ended from the server side: the trailers were queued, the stream was reset, or the
-    deadline expired."""
+    """Whether the call was ended from the server side: the trailers were queued, the stream was reset, the deadline
+    expired, or the server shuts down."""
     closed: bool
     """Whether the connection cleaned up the stream. Nothing can be sent or received anymore."""
     cancelCode: StatusCode | None
-    """Set to ``CANCELLED`` or ``DEADLINE_EXCEEDED`` if the call ended before the handler ended it."""
+    """Set to ``CANCELLED``, ``DEADLINE_EXCEEDED``, or ``UNAVAILABLE`` when the server shuts down, if the call ended
+    before the handler ended it."""
     resetCode: int | None
     """The error code of the client's ``RST_STREAM``, if it sent one."""
     localResetCode: int | None
@@ -718,19 +719,27 @@ class GrpcStream:
 
     def _deadlineExpired(self):
         self._deadlineCall = None
-        if not self.enforceDeadline or self.ended or self.closed or self.cancelCode is not None:
+        if self.enforceDeadline:
+            self._cancel(StatusCode.DEADLINE_EXCEEDED)
+
+    def shutDown(self):
+        """Ends the call because the server shuts down, see ``TwistedGrpcStreamAdapter``."""
+        self._cancel(StatusCode.UNAVAILABLE)
+
+    def _cancel(self, code: StatusCode):
+        """Ends the call from the server side with the given status, unless it ended already."""
+        if self.ended or self.closed or self.cancelCode is not None:
             return
-        self.cancelCode = StatusCode.DEADLINE_EXCEEDED
+        self.cancelCode = code
         self.ended = True
+        self._cancelDeadline()
         if self._pendingWrite is not None or self._conn._outboundStreamQueues.get(self.streamID):
             # the status would have to wait for the queued data, which a client that stopped reading never takes
             self.localResetCode = ErrorCodes.CANCEL
             self._conn.abortRequest(self.streamID, ErrorCodes.CANCEL)
         else:
             trailers = status_trailers(
-                StatusCode.DEADLINE_EXCEEDED,
-                "Deadline Exceeded",
-                trailers_only=not self.headersSent,
+                code, self.cancelledError().details, trailers_only=not self.headersSent
             )
             self.responseTrailers = trailers
             self._conn.endRequestWithTrailers(self.streamID, trailers)
@@ -746,6 +755,8 @@ class GrpcStream:
         code = self.cancelCode or StatusCode.CANCELLED
         if code == StatusCode.DEADLINE_EXCEEDED:
             details = "Deadline Exceeded"
+        elif code == StatusCode.UNAVAILABLE:
+            details = "Server shutting down"
         elif self.resetCode is not None:
             details = f"Stream reset by the client with error code {self.resetCode}"
         else:
@@ -796,7 +807,8 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
     """
     The ``GrpcStreamAdapter`` of a ``GrpcStream``, used from the handler's thread. twisted is not thread-safe, so
     every operation is scheduled onto the reactor thread, and the blocking ones wait for it to complete. Waiting
-    ends with a ``CallCancelledError`` if the reactor stops.
+    ends with a ``CallCancelledError`` if the reactor stops, or the threadpool that runs the handler is being stopped,
+    see ``_giveUpIfShuttingDown``.
     """
 
     def __init__(self, stream: GrpcStream):
@@ -903,8 +915,7 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
 
         self._reactor.callFromThread(_run)
         while not done.wait(0.5):
-            if self._mode() == "stopped":
-                raise CallCancelledError(StatusCode.CANCELLED, "Server shut down")
+            self._giveUpIfShuttingDown()
         result = outcome[0]
         if isinstance(result, Failure):
             result.raiseException()
@@ -959,8 +970,26 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
                 pass
             if end is not None and time.monotonic() >= end:
                 raise TimeoutError(f"no data received from the gRPC client within {timeout}s")
-            if self._mode() == "stopped":
-                raise CallCancelledError(StatusCode.CANCELLED, "Server shut down")
+            self._giveUpIfShuttingDown()
+
+    def _giveUpIfShuttingDown(self):
+        """
+        Called by a handler that has been waiting for half a second, for the client or the reactor. Raises a
+        ``CallCancelledError`` if the server shuts down, so the handler's thread ends:
+
+        * the reactor stopped: the connections are gone, so the call is over.
+        * the threadpool that runs the handler is being stopped, while the reactor still runs. A server that lets the
+          requests in flight finish stops the threadpool before the reactor, and waits for the threadpool's threads,
+          which would otherwise wait for the client until the stop gave up on them, or forever. The call ends with an
+          ``UNAVAILABLE`` status, or a reset if response data is still queued. Only waiting is cut short, so calls
+          that don't wait for the client finish as usual.
+        """
+        if self._mode() == "stopped":
+            raise CallCancelledError(StatusCode.CANCELLED, "Server shut down")
+        # twisted's ``ThreadPool.stop`` marks the pool as joined before it waits for the threads
+        if getattr(self._stream._threadpool, "joined", False):
+            self._callFromThread(self._stream.shutDown)
+            raise CallCancelledError(StatusCode.UNAVAILABLE, "Server shutting down")
 
     def send_headers(self, headers: RawHeaders):
         self._blockingCall(self._stream.sendHeaders, validate_headers(headers))

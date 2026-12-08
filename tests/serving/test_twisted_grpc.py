@@ -15,6 +15,7 @@ import h2.errors
 import h2.events
 import pytest
 from twisted.internet.address import IPv4Address
+from twisted.python.threadpool import ThreadPool
 from twisted.web import _http2
 from twisted.web import http as twisted_http
 from twisted.web._http2 import H2Connection
@@ -1156,6 +1157,140 @@ class TestIdleTimeout:
 
         _wait(done, timeout=6)
         assert outcome["error"].code == StatusCode.CANCELLED
+
+
+class _OwnThreadPoolGateway(TwistedGateway):
+    """Runs the gRPC handlers in a threadpool of their own, which a test can stop like a server does on shutdown."""
+
+    def __init__(self, gateway: Gateway, threadpool: ThreadPool):
+        super().__init__(gateway, grpc=True)
+        self.grpcThreadpool = threadpool
+
+    def buildH2Connection(self) -> GrpcH2Connection:
+        return GrpcH2Connection(grpcListener=self.grpcListener, threadpool=self.grpcThreadpool)
+
+
+@pytest.fixture
+def own_threadpool():
+    threadpool = ThreadPool(minthreads=1, maxthreads=4, name="test-grpc-handlers")
+    threadpool.start()
+    yield threadpool
+    if not threadpool.joined:
+        _stop_threadpool(threadpool, timeout=5)
+
+
+def _stop_threadpool(threadpool: ThreadPool, timeout: float) -> bool:
+    """
+    Stops the threadpool from another thread while the reactor runs, like a server that lets the requests in flight
+    finish, and returns whether it stopped within the timeout. twisted's ``ThreadPool.stop`` waits for the threads
+    without a timeout.
+    """
+    stopper = threading.Thread(target=threadpool.stop, daemon=True)
+    stopper.start()
+    stopper.join(timeout)
+    return not stopper.is_alive()
+
+
+class TestShutdown:
+    """A server that stops the threadpool before the reactor waits for the handlers' threads, which mustn't wait for
+    the client."""
+
+    def test_waiting_for_the_client_ends(
+        self, serve_twisted_tcp_server, router, gateway, own_threadpool
+    ):
+        outcome = {}
+        receiving = threading.Event()
+
+        @route("/test.Shutdown/Bidi", methods=["GRPC"])
+        def bidi(request: GrpcRequest):
+            receiving.set()
+            try:
+                request.call.receive()
+            except CallCancelledError as e:
+                outcome["error"] = e
+                raise
+
+        router.add(bidi)
+        server = serve_twisted_tcp_server(_OwnThreadPoolGateway(gateway, own_threadpool))
+        unblock = threading.Event()
+
+        def requests():
+            unblock.wait(10)
+            yield from ()
+
+        with grpc.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            responses = channel.stream_stream("/test.Shutdown/Bidi")(requests(), timeout=10)
+            _wait(receiving)
+
+            assert _stop_threadpool(own_threadpool, timeout=5), "the threadpool didn't stop"
+            with pytest.raises(grpc.RpcError) as e:
+                list(responses)
+            unblock.set()
+
+        assert e.value.code() == grpc.StatusCode.UNAVAILABLE
+        assert e.value.details() == "Server shutting down"
+        assert outcome["error"].code == StatusCode.UNAVAILABLE
+
+    def test_waiting_for_the_client_to_read_ends(
+        self, serve_twisted_tcp_server, raw_client, router, gateway, own_threadpool
+    ):
+        """A handler blocked sending to a client that doesn't read: the queued data would hold up the status, so the
+        stream is reset."""
+        outcome = {}
+        sending = threading.Event()
+
+        @route("/test.Shutdown/Download", methods=["GRPC"])
+        def download(request: GrpcRequest):
+            sending.set()
+            try:
+                request.call.send(b"x" * LARGE)
+            except CallCancelledError as e:
+                outcome["error"] = e
+
+        router.add(download)
+        server = serve_twisted_tcp_server(_OwnThreadPoolGateway(gateway, own_threadpool))
+        client = raw_client(server.port)
+        # the client doesn't open its windows, so the handler blocks
+        client.acknowledge = False
+        stream_id = client.start(b"/test.Shutdown/Download", end_stream=True)
+        _wait(sending)
+
+        assert _stop_threadpool(own_threadpool, timeout=5), "the threadpool didn't stop"
+        response = client.response(stream_id)
+
+        assert response.reset == h2.errors.ErrorCodes.CANCEL
+        assert outcome["error"].code == StatusCode.UNAVAILABLE
+
+    def test_calls_that_dont_wait_finish(
+        self, serve_twisted_tcp_server, router, gateway, own_threadpool
+    ):
+        """Only waiting is cut short: a call whose handler is busy while the threadpool is being stopped finishes."""
+        busy = threading.Event()
+        release = threading.Event()
+
+        @route("/test.Shutdown/Unary", methods=["GRPC"])
+        def unary(request: GrpcRequest):
+            message = request.call.receive()
+            busy.set()
+            release.wait(5)
+            request.call.send(message)
+            request.call.finish()
+
+        router.add(unary)
+        server = serve_twisted_tcp_server(_OwnThreadPoolGateway(gateway, own_threadpool))
+
+        with grpc.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            future = channel.unary_unary("/test.Shutdown/Unary").future(b"hello", timeout=10)
+            _wait(busy)
+            stopper = threading.Thread(target=own_threadpool.stop, daemon=True)
+            stopper.start()
+            # the handler is still busy, and isn't waiting for the client
+            time.sleep(1)
+            release.set()
+
+            assert future.result() == b"hello"
+            stopper.join(5)
+            assert not stopper.is_alive()
 
 
 class TestMixedConnection:
