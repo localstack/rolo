@@ -123,7 +123,8 @@ class GrpcH2Connection(H2Connection):
       handler consumed it. A gRPC handler that reads slowly then holds back its own stream, but not the others on
       the connection.
     * makes the limits of twisted's Rapid Reset protection (CVE-2023-44487) configurable, since gRPC clients reset a
-      stream for every cancelled call or exceeded deadline.
+      stream for every cancelled call or exceeded deadline. ``TwistedGateway`` passes its ``resetTokenBurst`` and
+      ``resetTokenRate`` on.
     * keeps connections with open gRPC streams from timing out while the client is still there, see
       ``timeoutConnection``.
     """

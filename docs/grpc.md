@@ -133,6 +133,21 @@ Twisted closes connections that were idle for the site's `timeOut` (60 seconds b
 gRPC streams may stay silent for much longer, like a Pub/Sub StreamingPull while no messages flow, so a connection
 with an open gRPC stream pings the client instead, and stays open as long as the client answers.
 
+## Stream resets
+
+Twisted protects HTTP/2 connections against floods of stream resets (Rapid Reset, CVE-2023-44487): a client that
+resets more streams than a burst limit allows, or more per second than a rate limit allows in the long run, loses the
+connection, with all calls on it.
+gRPC clients reset a stream for each call they cancel, and each deadline they enforce themselves, so a client that
+cancels many calls on one connection can run into these limits.
+`TwistedGateway` keeps Twisted's limits by default, and lets you change them for connections that serve gRPC:
+
+```python
+site = TwistedGateway(gateway, grpc=True)
+site.resetTokenBurst = 10_000
+site.resetTokenRate = 1_000
+```
+
 ## Threads
 
 Each gRPC call runs in a thread of the reactor's threadpool for its whole lifetime, like websockets do, unless it is

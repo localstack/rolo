@@ -753,6 +753,15 @@ class TwistedGateway(Site):
     grpcListener: GrpcListener | None
     """The listener that handles gRPC calls, or ``None`` if gRPC serving is disabled."""
 
+    resetTokenBurst: int | None = None
+    """The number of stream resets a client may send in a burst on an HTTP/2 connection that serves gRPC, before
+    twisted's Rapid Reset protection (CVE-2023-44487) drops the connection. gRPC clients reset a stream for every
+    call they cancel and every deadline they enforce themselves. ``None`` keeps twisted's default."""
+
+    resetTokenRate: float | None = None
+    """The number of stream resets per second a client may send in the long run on an HTTP/2 connection that serves
+    gRPC, see ``resetTokenBurst``. ``None`` keeps twisted's default."""
+
     def __init__(self, gateway: Gateway, grpc: bool = False):
         """
         :param gateway: the gateway to serve
@@ -776,4 +785,9 @@ class TwistedGateway(Site):
         """
         if self.grpcListener is None:
             return RoloH2Connection()
-        return GrpcH2Connection(grpcListener=self.grpcListener, threadpool=reactor.getThreadPool())
+        return GrpcH2Connection(
+            grpcListener=self.grpcListener,
+            threadpool=reactor.getThreadPool(),
+            resetTokenBurst=self.resetTokenBurst,
+            resetTokenRate=self.resetTokenRate,
+        )

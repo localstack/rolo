@@ -11,6 +11,7 @@ import time
 import grpc
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
 import pytest
 from twisted.internet.address import IPv4Address
@@ -1241,6 +1242,60 @@ class TestConnection:
         assert isinstance(connection, GrpcH2Connection)
         assert connection.grpcListener is site.grpcListener
         assert isinstance(connection.conn, TrailersH2Connection)
+        # twisted's reset limits by default
+        assert connection._resetTokenBurst == H2Connection._resetTokenBurst
+        assert connection._resetTokenRate == H2Connection._resetTokenRate
+
+    @pytest.mark.parametrize("burst, dropped", [(6, False), (5, True)])
+    def test_reset_limits_of_gateway(
+        self, serve_twisted_tcp_server, raw_client, router, gateway, burst, dropped
+    ):
+        """twisted drops a connection whose client resets too many streams, which gRPC clients do for every call
+        they cancel. The gateway passes its limits on to the connection."""
+
+        @route("/test.Reset/Wait", methods=["GRPC"])
+        def wait(request: GrpcRequest):
+            try:
+                request.call.receive()
+            except CallCancelledError:
+                pass
+
+        @route("/test.Reset/Echo", methods=["GRPC"])
+        def echo(request: GrpcRequest):
+            request.call.send(request.call.receive())
+            request.call.finish()
+
+        router.add([wait, echo])
+        site = TwistedGateway(gateway, grpc=True)
+        site.resetTokenBurst = burst
+        # no refill, so the limit doesn't depend on timing
+        site.resetTokenRate = 0
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+
+        for _ in range(6):
+            stream_id = client.start(b"/test.Reset/Wait")
+            client.conn.reset_stream(stream_id, h2.errors.ErrorCodes.CANCEL)
+            client._flush()
+
+        if dropped:
+            goaways = []
+            deadline = time.monotonic() + 5
+            while not goaways and time.monotonic() < deadline:
+                try:
+                    client.read(0.5)
+                except TimeoutError:
+                    pass
+                goaways = [
+                    e for e in client.events[0] if isinstance(e, h2.events.ConnectionTerminated)
+                ]
+            assert [e.error_code for e in goaways] == [h2.errors.ErrorCodes.ENHANCE_YOUR_CALM]
+        else:
+            stream_id = client.start(b"/test.Reset/Echo")
+            client.send(stream_id, encode_message(b"still there"), end_stream=True)
+            response = client.response(stream_id)
+            assert response.data == encode_message(b"still there")
+            assert response.trailers == [(b"grpc-status", b"0")]
 
     def test_reset_limits_are_configurable(self):
         connection = GrpcH2Connection(resetTokenBurst=5, resetTokenRate=1.5)
