@@ -153,3 +153,10 @@ site.resetTokenRate = 1_000
 Each gRPC call runs in a thread of the reactor's threadpool for its whole lifetime, like websockets do, unless it is
 handed over to a `GrpcStreamProxy`.
 Long-lived streaming calls therefore count against the size of the threadpool.
+
+Blocking operations of a call, like `receive()`, only give up when the client ends the call, the connection is lost,
+the deadline expires, or the reactor stops.
+A server that stops the reactor's threadpool before the reactor, to let the requests in flight finish, therefore waits
+for a handler blocked in `receive()` until the threadpool's stop gives up on its thread, or forever if it has no
+timeout.
+Once the reactor stops, the call is cancelled and the handler's thread ends.
