@@ -102,7 +102,10 @@ class GrpcStreamProxy:
         _ForwardedCall(self._pool, stream).start()
 
     def close(self):
-        """Closes the connections to the upstream. Calls that are still being forwarded are reset."""
+        """
+        Closes the connections to the upstream. Calls that are still being forwarded are reset, and calls forwarded
+        afterwards fail with an ``UNAVAILABLE`` status.
+        """
         if self._reactor.running:
             self._reactor.callFromThread(self._pool.close)
         else:
@@ -434,6 +437,10 @@ class _UpstreamConnection(Protocol):
         self._readyTimeout = None
 
     def connectionMade(self):
+        if self.pool.closed:
+            # the proxy was closed while the connection was being established
+            self.transport.loseConnection()
+            return
         if ITCPTransport.providedBy(self.transport):
             self.transport.setTcpNoDelay(True)
         self.conn.initiate_connection()
@@ -562,7 +569,7 @@ class _UpstreamConnection(Protocol):
                 # the upstream didn't process the call
                 self.calls.pop(streamID)
                 call.upstreamFailed("The upstream refused the call")
-        self.pool.connectionClosed(self)
+        self.pool.connectionDraining(self)
         if not self.calls:
             self.transport.loseConnection()
 
@@ -599,9 +606,16 @@ class _UpstreamPool:
         self.maxConnections = maxConnections
         self.connections: list[_UpstreamConnection] = []
         self.connecting: list[_UpstreamConnection] = []
+        self.draining: list[_UpstreamConnection] = []
+        """The connections the upstream sent a GOAWAY on, which take no new calls, but finish the calls in flight."""
         self.waiting: deque[_ForwardedCall] = deque()
+        self.closed = False
+        """Whether the proxy was closed: calls fail, and no new connections are made."""
 
     def acquire(self, call: _ForwardedCall):
+        if self.closed:
+            call.upstreamFailed("Proxy closed")
+            return
         self.waiting.append(call)
         self._dispatch()
 
@@ -673,15 +687,31 @@ class _UpstreamPool:
             if not self.connections:
                 self._failWaiting(f"Upstream {self.host}:{self.port} closed the connection")
             return
+        if connection in self.draining:
+            self.draining.remove(connection)
         if connection in self.connections:
             self.connections.remove(connection)
+        self._dispatch()
+
+    def connectionDraining(self, connection: _UpstreamConnection):
+        """Called when the upstream sent a GOAWAY on the connection. It may come more than once."""
+        if connection in self.connecting:
+            # before the upstream's SETTINGS arrived, so no call was forwarded on it yet
+            self.connectionClosed(connection)
+            return
+        if connection in self.connections:
+            self.connections.remove(connection)
+            # keep it, so ``close`` closes it, until it's lost
+            self.draining.append(connection)
         self._dispatch()
 
     def capacityChanged(self):
         self._dispatch()
 
     def close(self):
+        self.closed = True
         self._failWaiting("Proxy closed")
-        for connection in [*self.connections, *self.connecting]:
+        for connection in [*self.connections, *self.connecting, *self.draining]:
+            # a connection that is still being established has no transport yet, it closes itself once it's made
             if connection.transport is not None:
                 connection.transport.loseConnection()

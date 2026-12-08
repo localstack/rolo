@@ -8,10 +8,15 @@ from concurrent.futures import ThreadPoolExecutor
 import grpc
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
 import h2.settings
 import pytest
 from hyperframe.frame import GoAwayFrame
+from twisted.internet.error import ConnectionDone
+from twisted.internet.task import Clock
+from twisted.internet.testing import StringTransport
+from twisted.python.failure import Failure
 
 from rolo import Request, Router, route
 from rolo.gateway import Gateway
@@ -20,7 +25,7 @@ from rolo.grpc import GrpcRequest, StatusCode
 from rolo.grpc.protocol import encode_message
 from rolo.routing import handler_dispatcher
 from rolo.serving.twisted import TwistedGateway
-from rolo.serving.twisted_grpc_proxy import GrpcStreamProxy
+from rolo.serving.twisted_grpc_proxy import GrpcStreamProxy, _UpstreamConnection, _UpstreamPool
 from rolo.testing.pytest import get_random_tcp_port
 
 from .test_twisted_grpc import RawH2Client
@@ -502,8 +507,37 @@ class TestFailures:
         finally:
             upstream.close()
 
+    def test_forward_after_close(self, scripted_upstream, serve_proxy, channel_to):
+        """A call forwarded after the proxy was closed fails, without a connection to the upstream."""
+        upstream = scripted_upstream(lambda *args: None)
+        server, proxy = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        proxy.close()
+
+        with pytest.raises(grpc.RpcError) as e:
+            channel_to(server).unary_unary("/test.Upstream/Unary")(b"", timeout=5)
+
+        assert e.value.code() == grpc.StatusCode.UNAVAILABLE
+        assert e.value.details() == "Proxy closed"
+        assert upstream.connections == 0
+
 
 class TestConnections:
+    def test_connection_made_after_close(self):
+        """A connection to the upstream that was still being established when the proxy was closed has no
+        transport to close yet, so it closes itself once it's made."""
+        pool = _UpstreamPool("127.0.0.1", 1, Clock(), connectTimeout=1)
+        connection = _UpstreamConnection(pool)
+        pool.connecting.append(connection)
+        pool.close()
+        transport = StringTransport()
+
+        connection.makeConnection(transport)
+
+        assert transport.disconnecting
+        assert transport.value() == b""
+        connection.connectionLost(Failure(ConnectionDone()))
+        assert pool.connecting == []
+
     def test_max_concurrent_streams(self, grpcio_upstream, serve_proxy, channel_to):
         """An upstream that allows one stream per connection gets a connection for each concurrent call."""
         upstream, servicer = grpcio_upstream([("grpc.max_concurrent_streams", 1)])
@@ -700,6 +734,40 @@ class TestUpstreamBehaviour:
         assert response.trailers == [(b"grpc-status", b"0")]
         assert upstream.connections == 2
         # the proxy closed the connection that went away once its last call finished
+        deadline = time.monotonic() + 3
+        while upstream.closed_connections < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert upstream.closed_connections == 1
+        assert _ping(client)
+
+    @pytest.mark.parametrize("goaway", [False, True], ids=["open", "draining"])
+    def test_close_resets_calls_in_flight(self, scripted_upstream, serve_proxy, raw_client, goaway):
+        """Closing the proxy resets the calls it forwards, also those that still finish on a connection the upstream
+        sent a GOAWAY on."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                if goaway:
+                    # twice, like grpc-go's graceful shutdown, and before the response headers, so the proxy has
+                    # handled them once the client has the headers
+                    upstream.goAway(sock, last_stream_id=event.stream_id)
+                    upstream.goAway(sock, last_stream_id=event.stream_id)
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+
+        upstream = scripted_upstream(on_event)
+        server, proxy = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Long")
+        client.send(stream_id, encode_message(b"request"))
+        deadline = time.monotonic() + 5
+        while not any(isinstance(e, h2.events.ResponseReceived) for e in client.events[stream_id]):
+            assert time.monotonic() < deadline, "no response headers"
+            client.read(1)
+        proxy.close()
+
+        response = client.response(stream_id)
+        assert response.reset == h2.errors.ErrorCodes.CANCEL
         deadline = time.monotonic() + 3
         while upstream.closed_connections < 1 and time.monotonic() < deadline:
             time.sleep(0.05)
