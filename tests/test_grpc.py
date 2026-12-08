@@ -256,6 +256,47 @@ def test_message_decoder_errors():
     assert e.value.code == StatusCode.INTERNAL
 
 
+PAYLOAD = b"hello world " * 100
+
+
+@pytest.mark.parametrize(
+    "encoding, compressed, details",
+    [
+        # gzip ends with a CRC-32 and the length, deflate (zlib) with an Adler-32 checksum
+        ("gzip", compress(PAYLOAD, "gzip")[:-8], "incomplete"),
+        ("deflate", compress(PAYLOAD, "deflate")[:-4], "incomplete"),
+        ("gzip", compress(PAYLOAD, "gzip")[:15], "incomplete"),
+        ("gzip", compress(PAYLOAD, "gzip") + b"junk", "after the end"),
+        ("gzip", compress(b"hello ", "gzip") + compress(b"world", "gzip"), "after the end"),
+    ],
+    ids=[
+        "gzip-trailer-missing",
+        "deflate-checksum-missing",
+        "cut-in-the-middle",
+        "trailing-bytes",
+        "two-streams",
+    ],
+)
+def test_message_decoder_rejects_incomplete_compression(encoding, compressed, details):
+    """Like grpc-core, a compressed message must be exactly one complete stream."""
+    decoder = MessageDecoder(encoding=encoding)
+    decoder.feed(encode_message(compressed, compressed=True))
+
+    with pytest.raises(GrpcError) as e:
+        decoder.next_message()
+
+    assert e.value.code == StatusCode.INTERNAL
+    assert details in e.value.details
+
+
+def test_message_decoder_accepts_empty_compressed_message():
+    """grpc-core accepts an empty message with the compressed flag set, although it sends them uncompressed."""
+    decoder = MessageDecoder(encoding="gzip")
+    decoder.feed(encode_message(b"", compressed=True))
+
+    assert decoder.next_message() == b""
+
+
 def test_compress_round_trip():
     assert gzip.decompress(compress(b"data", "gzip")) == b"data"
     assert zlib.decompress(compress(b"data", "deflate")) == b"data"

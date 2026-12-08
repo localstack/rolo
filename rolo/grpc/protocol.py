@@ -354,6 +354,18 @@ def _decompress(message: bytes, encoding: str, max_length: int) -> bytes:
             StatusCode.RESOURCE_EXHAUSTED,
             f"Received message larger than max ({max_length} bytes) after decompression",
         )
+    # zlib returns what it could inflate from a truncated stream without an error, and its checksum is only verified
+    # at the end. checked after the size, since decompression cut short by the limit doesn't reach the end either. an
+    # empty message is accepted like grpc-core does.
+    if message and not decompressor.eof:
+        raise GrpcError(
+            StatusCode.INTERNAL, "Could not decompress message: the compressed data is incomplete"
+        )
+    if decompressor.unused_data:
+        raise GrpcError(
+            StatusCode.INTERNAL,
+            "Could not decompress message: data after the end of the compressed data",
+        )
     return decompressed
 
 
