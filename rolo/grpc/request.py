@@ -22,8 +22,8 @@ class GrpcRequest(_SansIORequest):
     """
     A gRPC call as an HTTP request. The request method is the artificial ``GRPC`` method, so routes have to opt in
     to gRPC calls, like with ``@route("/<path:path>", methods=["GRPC"])``, and endpoints that don't know gRPC never
-    receive one. The path is the gRPC method, like ``/google.pubsub.v1.Publisher/Publish``, and the host comes from
-    the ``:authority`` pseudo-header.
+    receive one: a ``Router`` doesn't match gRPC calls against rules without methods. The path is the gRPC method,
+    like ``/google.pubsub.v1.Publisher/Publish``, and the host comes from the ``:authority`` pseudo-header.
 
     The request has no body: the endpoint exchanges messages with the client through ``call``, or forwards the
     HTTP/2 stream verbatim through ``grpc_stream``.

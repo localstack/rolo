@@ -693,9 +693,25 @@ class TestStatus:
 
         assert channel.unary_unary("/test.Status/Return")(b"", timeout=5) == b"result"
 
+    def test_route_without_methods_is_unimplemented(self, serve_grpc_h2c, router, gateway):
+        """A route without methods matches any HTTP method, but no gRPC call: its endpoint doesn't know gRPC, and
+        would end the call with OK and no messages."""
+
+        @route("/test.Plain/<path:path>")
+        def plain(request: Request, path: str):
+            return Response("plain", 200)
+
+        router.add(plain)
+        channel, _ = serve_grpc_h2c(gateway)
+
+        with pytest.raises(grpc.RpcError) as e:
+            list(channel.unary_stream("/test.Plain/ServerStreaming")(b"", timeout=5))
+
+        assert e.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        assert e.value.details() == "Method not found: /test.Plain/ServerStreaming"
+
     def test_route_for_other_method_is_unimplemented(self, serve_grpc_h2c, router, gateway):
-        """A route that matches the path, but not the GRPC method, makes the router raise a MethodNotAllowed: for
-        gRPC, the method doesn't exist."""
+        """A route that matches the path, but not the GRPC method: for gRPC, the method doesn't exist."""
 
         @route("/test.Rest/<path:path>", methods=["POST"])
         def rest(request: Request, path: str):

@@ -22,8 +22,11 @@ ALPN over TLS. gRPC-Web is not gRPC, and is served like any other HTTP request.
 
 ## gRPC requests
 
-Like websocket requests, gRPC calls use an artificial HTTP method, `GRPC`, so routes opt in to gRPC calls, and
-endpoints that don't know gRPC never receive one.
+Like websocket requests, gRPC calls use an artificial HTTP method, `GRPC`, so routes opt in to gRPC calls.
+A `Router` matches a gRPC call only against rules that list `GRPC` in their methods: a rule without methods matches
+any HTTP method, but no gRPC call, so endpoints that don't know gRPC never receive one.
+Code that matches requests against the rules of a `Router` itself gets the same behavior with `Router.bind(request)`,
+instead of `url_map.bind`.
 The path of a gRPC call is the gRPC method, and the host comes from the `:authority` pseudo-header:
 
 ```python

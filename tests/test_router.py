@@ -7,6 +7,7 @@ import werkzeug
 from werkzeug.exceptions import MethodNotAllowed, NotFound, SecurityError
 from werkzeug.routing import RequestRedirect, Submount
 
+import rolo.routing.router as router_module
 from rolo import Request, Response, Router
 from rolo.routing import RequestArguments, RuleAdapter, WithHost, route
 
@@ -503,6 +504,77 @@ class TestRouter:
         request = Request("GET", "/my_api", server=("localhost.localstack.cloud", 4566))
         with pytest.raises(NotFound):
             router.dispatch(request)
+
+
+class TestOptInMethods:
+    def test_rule_without_methods_does_not_match_grpc(self):
+        router = Router()
+        router.add("/test.Service/Method", noop)
+
+        assert router.dispatch(Request("POST", "/test.Service/Method")).status_code == 200
+        # websockets still match rules without methods
+        assert router.dispatch(Request("WEBSOCKET", "/test.Service/Method")).status_code == 200
+        with pytest.raises(NotFound):
+            router.dispatch(Request("GRPC", "/test.Service/Method"))
+
+    def test_grpc_rule_is_not_shadowed_by_rule_without_methods(self):
+        router = Router()
+        router.add("/<path:path>", lambda request, args: Response(b"any"))
+        router.add("/<path:path>", lambda request, args: Response(b"grpc"), methods=["GRPC"])
+
+        assert router.dispatch(Request("GRPC", "/test.Service/Method")).data == b"grpc"
+        assert router.dispatch(Request("POST", "/test.Service/Method")).data == b"any"
+
+    def test_grpc_rules_follow_changes(self):
+        router = Router()
+        with pytest.raises(NotFound):
+            router.dispatch(Request("GRPC", "/test.Service/Method"))
+
+        rule = router.add("/test.Service/Method", noop, methods=["GRPC"])
+        assert router.dispatch(Request("GRPC", "/test.Service/Method")).status_code == 200
+
+        router.remove(rule)
+        with pytest.raises(NotFound):
+            router.dispatch(Request("GRPC", "/test.Service/Method"))
+
+    def test_grpc_rules_are_copied_when_rules_change(self, monkeypatch):
+        """``add`` and ``remove`` copy the GRPC rules, only if GRPC rules changed, so requests never have to."""
+        router = Router()
+        builds = []
+        build = router_module._build_opt_in_map
+
+        def counting_build(url_map, method):
+            builds.append(method)
+            return build(url_map, method)
+
+        monkeypatch.setattr(router_module, "_build_opt_in_map", counting_build)
+        grpc_rule = router.add("/test.Service/Method", noop, methods=["GRPC"])
+        assert builds == ["GRPC"]
+
+        router.add("/other", noop)
+        rest_rule = router.add("/rest", noop, methods=["POST"])
+        router.remove(rest_rule)
+        assert router.dispatch(Request("GRPC", "/test.Service/Method")).status_code == 200
+        assert builds == ["GRPC"]
+
+        router.remove(grpc_rule)
+        assert builds == ["GRPC", "GRPC"]
+        with pytest.raises(NotFound):
+            router.dispatch(Request("GRPC", "/test.Service/Method"))
+        assert builds == ["GRPC", "GRPC"]
+
+    def test_bind(self):
+        router = Router()
+        router.add("/<path:path>", noop)
+        grpc_rule = router.add("/<path:path>", noop, methods=["GRPC"])
+
+        request = Request("GRPC", "/test.Service/Method")
+        rule, args = router.bind(request).match(
+            "/test.Service/Method", method="GRPC", return_rule=True
+        )
+
+        assert rule == grpc_rule
+        assert args["path"] == "test.Service/Method"
 
 
 class TestWsgiIntegration:
