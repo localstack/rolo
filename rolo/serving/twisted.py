@@ -41,7 +41,7 @@ from rolo.websocket import (
 )
 
 if H2_ENABLED:
-    from twisted.web._http2 import H2Connection
+    from rolo.serving.twisted_h2 import RoloH2Connection
 
 if t.TYPE_CHECKING:
     from _typeshed.wsgi import WSGIEnvironment
@@ -236,6 +236,9 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
     Clients do this over cleartext TCP ("prior knowledge"), but some also do it over TLS without sending ALPN at
     all, like the AWS SDK for Java v2 Netty client with its default ``ProtocolNegotiation.ASSUME_PROTOCOL``. AWS
     accepts such connections.
+
+    Both ways to HTTP/2, prior knowledge and ALPN, go through ``_switchToH2``, which builds a ``RoloH2Connection``
+    instead of twisted's ``H2Connection``.
     """
 
     _prefaceBuffer = b""
@@ -244,8 +247,12 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
         if self._negotiatedProtocol is not None:
             return self._channel.dataReceived(data)
 
-        if getattr(self._channel.transport, "negotiatedProtocol", None) is not None:
-            # a protocol was negotiated via ALPN (or by a wrapping transport), which twisted handles
+        negotiatedProtocol = getattr(self._channel.transport, "negotiatedProtocol", None)
+        if negotiatedProtocol == b"h2":
+            # negotiated via ALPN (or by a wrapping transport). twisted would switch to its own ``H2Connection``
+            self._switchToH2()
+            return self._channel.dataReceived(data)
+        if negotiatedProtocol is not None:
             return super().dataReceived(data)
 
         # the preface may arrive in fragments, so we buffer until we can tell whether this is the preface
@@ -264,8 +271,8 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
 
     def _switchToH2(self):
         """
-        Replaces the HTTP/1 channel with an ``H2Connection``, the same way
-        ``_GenericHTTPChannelProtocol.dataReceived`` does when ALPN negotiated ``h2``.
+        Replaces the HTTP/1 channel with a ``RoloH2Connection``, the same way
+        ``_GenericHTTPChannelProtocol.dataReceived`` does with twisted's ``H2Connection`` when ALPN negotiated ``h2``.
         """
         if not H2_ENABLED:
             raise ValueError("Received HTTP/2 connection preface without HTTP/2 support.")
@@ -278,7 +285,7 @@ class PriorKnowledgeHTTPChannelProtocol(_GenericHTTPChannelProtocol):
         self._channel.setTimeout(None)
 
         transport = self._channel.transport
-        self._channel = H2Connection()
+        self._channel = RoloH2Connection()
         self._channel.requestFactory = self._requestFactory
         self._channel.site = self._site
         self._channel.factory = self._factory
