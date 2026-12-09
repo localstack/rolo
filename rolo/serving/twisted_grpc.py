@@ -24,7 +24,6 @@ from queue import Empty
 from urllib.parse import unquote_to_bytes
 
 import h2.config
-import h2.connection
 import h2.errors
 import h2.events
 import h2.exceptions
@@ -33,7 +32,7 @@ import priority
 from twisted.internet.defer import Deferred
 from twisted.python import threadable
 from twisted.python.failure import Failure
-from twisted.web._http2 import _END_STREAM_SENTINEL, H2Connection
+from twisted.web._http2 import _END_STREAM_SENTINEL
 
 from rolo.grpc.adapter import GrpcEnvironment, GrpcListener, GrpcStreamAdapter
 from rolo.grpc.errors import CallCancelledError
@@ -45,15 +44,17 @@ from rolo.grpc.protocol import (
     validate_headers,
 )
 from rolo.grpc.status import StatusCode
+from rolo.serving.twisted_h2 import ClampedWindowH2Connection, RoloH2Connection
 
 LOG = logging.getLogger(__name__)
 
 ErrorCodes = h2.errors.ErrorCodes
 
 
-class TrailersH2Connection(h2.connection.H2Connection):
+class TrailersH2Connection(ClampedWindowH2Connection):
     """
-    The ``h2`` connection state machine of a ``GrpcH2Connection``. twisted ends every stream with
+    The ``h2`` connection state machine of a ``GrpcH2Connection``, which reports a negative flow-control window as 0
+    like the one of every ``RoloH2Connection``, see ``ClampedWindowH2Connection``. twisted ends every stream with
     ``self.conn.end_stream(streamID)``, which sends an empty DATA frame with the END_STREAM flag. When trailers are
     pending for the stream, this sends them instead: a second HEADERS frame with END_STREAM, or the only one when no
     response headers were sent ("Trailers-Only").
@@ -111,9 +112,9 @@ class TrailersH2Connection(h2.connection.H2Connection):
         return events
 
 
-class GrpcH2Connection(H2Connection):
+class GrpcH2Connection(RoloH2Connection):
     """
-    An ``H2Connection`` that serves gRPC calls itself, and all other requests as twisted does. A request is a gRPC
+    A ``RoloH2Connection`` that serves gRPC calls itself, and all other requests as twisted does. A request is a gRPC
     call if it's a ``POST`` with an ``application/grpc`` content type; gRPC-Web is not gRPC. The connection:
 
     * hands gRPC calls to a ``GrpcStream`` instead of an ``H2Stream`` with a ``twisted.web.http.Request``.

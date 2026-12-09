@@ -44,6 +44,7 @@ from rolo.serving.twisted import (
     WebSocketChannel,
     WebsocketResourceDecorator,
 )
+from rolo.serving.twisted_grpc import GrpcH2Connection
 from rolo.serving.twisted_h2 import ClampedWindowH2Connection, RoloH2Connection
 from rolo.websocket import WebSocketListener, WebSocketRequest
 from rolo.websocket.adapter import CreateConnection, TextMessage
@@ -447,15 +448,18 @@ def test_http2_connections_are_rolo_connections(protocol_gateway, alpn):
         protocol.connectionLost(Failure(ConnectionDone()))
 
 
-def test_http2_window_shrinks_below_data_in_flight():
+@pytest.mark.parametrize(
+    "connection_class", [RoloH2Connection, GrpcH2Connection], ids=["rolo", "grpc"]
+)
+def test_http2_window_shrinks_below_data_in_flight(connection_class):
     """
     A client that lowers its SETTINGS_INITIAL_WINDOW_SIZE while response data is queued can make a stream's window
     negative. twisted's sending loop then tried to send more than the window allowed, and stopped for good on h2's
     FlowControlError, for every stream of the connection. The loop sends one frame per reactor iteration, so this
-    runs it one iteration at a time on a fake clock.
+    runs it one iteration at a time on a fake clock. Connections that serve gRPC send with the same loop.
     """
     clock = Clock()
-    connection = RoloH2Connection(reactor=clock)
+    connection = connection_class(reactor=clock)
     connection.requestFactory = TwistedHTTPRequest
     transport = StringTransport()
     connection.makeConnection(transport)
