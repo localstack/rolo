@@ -127,6 +127,16 @@ The proxy keeps a pool of connections to the upstream, and respects the number o
 allows on a connection.
 When the upstream can't be reached, the client gets an `UNAVAILABLE` status.
 
+An upstream may refuse a call without processing it: when it closes a connection with a GOAWAY frame, like a grpc-go
+server does at its `MaxConnectionAge`, it refuses the calls whose streams are above the GOAWAY's `last_stream_id`,
+and it may reset a stream with `REFUSED_STREAM`.
+Such a call is safe to replay, so the proxy forwards it again, after a GOAWAY on another connection, up to three
+times.
+For that, the proxy keeps the request data it sent for a call, up to 1 MiB, until the upstream answers the call or
+consumes its data.
+A call the proxy can't replay fails, with an `UNAVAILABLE` status after a GOAWAY, and with the `REFUSED_STREAM`
+reset otherwise.
+
 ## Idle connections
 
 Twisted closes connections that were idle for the site's `timeOut` (60 seconds by default).

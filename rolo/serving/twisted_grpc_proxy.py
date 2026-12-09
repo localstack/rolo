@@ -37,6 +37,12 @@ from .twisted_h2 import advertise_stream_window, check_window_size, open_connect
 
 LOG = logging.getLogger(__name__)
 
+MAX_REPLAYS = 3
+"""How often the proxy replays a call that the upstream refused without processing it, see ``_ForwardedCall.replay``."""
+
+MAX_REPLAY_BYTES = 1024 * 1024
+"""The most request data of a call the proxy keeps to replay the call, see ``_ForwardedCall.replay``."""
+
 
 class GrpcStreamProxy:
     """
@@ -55,6 +61,13 @@ class GrpcStreamProxy:
     can't be reached, the client gets an ``UNAVAILABLE`` status; when the connection to the upstream is lost during
     a call, the client gets an ``UNAVAILABLE`` status if the upstream hadn't sent its response headers yet, and the
     stream is reset with ``CANCEL`` otherwise.
+
+    A call the upstream refused without processing it, because its stream is above the ``last_stream_id`` of a
+    GOAWAY, or because the upstream reset it with ``REFUSED_STREAM``, is safe to replay (RFC 9113, section 8.7). The
+    proxy replays it on another connection, like when the upstream rotates its connections (grpc-go's
+    ``MaxConnectionAge``), up to ``MAX_REPLAYS`` times, as long as it still has the request data it sent, see
+    ``_ForwardedCall.replay``. Otherwise the client gets an ``UNAVAILABLE`` status after a GOAWAY, and the
+    ``REFUSED_STREAM`` reset.
 
     A connection carries as many concurrent calls as the upstream allows with ``SETTINGS_MAX_CONCURRENT_STREAMS``,
     the proxy opens more connections as needed. The connections receive with the same flow-control windows as the
@@ -164,6 +177,10 @@ class _ForwardedCall:
         self._writing = False
         self._flushingDownstream = False
         self._unacknowledgedBytes = 0
+        self._sent: list[bytes] | None = []
+        """The request data sent to the upstream, kept to replay the call, or ``None`` once it can't be replayed."""
+        self._sentBytes = 0
+        self._replays = 0
 
     def start(self):
         self.downstream.takeOver(self.downstreamReceived)
@@ -240,9 +257,9 @@ class _ForwardedCall:
             while self._toUpstream and self._sendToUpstream(self._toUpstream[0]):
                 pass
         except h2.exceptions.StreamClosedError:
-            # the upstream closed the stream, its reset event follows
+            # the upstream reset the stream, and the reset event follows. it decides what happens to the request
+            # queued for the upstream: a REFUSED_STREAM reset replays it, any other one drops it
             self._upstreamClosed = True
-            self._dropRequest()
         except h2.exceptions.ProtocolError as e:
             # the connection to the upstream is broken. this may run in the client connection's ``dataReceived``,
             # where an error would drop the whole client connection
@@ -272,12 +289,60 @@ class _ForwardedCall:
             if window <= 0:
                 return False
             end = min(len(data), offset + window)
-            conn.send_data(self.streamID, bytes(data[offset:end]))
+            chunk = bytes(data[offset:end])
+            conn.send_data(self.streamID, chunk)
+            self._keepForReplay(chunk)
             item[2] = offset = end
         if offset == len(data):
             self._toUpstream.popleft()
             # the upstream took the data, so the client may send more
             self.downstream.dataConsumed(flowControlledLength)
+        return True
+
+    def _keepForReplay(self, data: bytes):
+        if self._sent is None:
+            return
+        self._sentBytes += len(data)
+        if self._sentBytes > MAX_REPLAY_BYTES:
+            self._sent = None
+        else:
+            self._sent.append(data)
+
+    def upstreamTookCall(self):
+        """Called when the upstream sent anything on the call's stream, or opened its flow-control window: it
+        processes the call, and won't refuse it anymore."""
+        self._sent = None
+
+    def replay(self) -> bool:
+        """
+        Called when the upstream refused the call without processing it. Forwards the call again, on another
+        connection unless the upstream only reset the stream: the request headers, the request data sent so far, and
+        the end of the request if it was sent, followed by what the client sends next. ``grpc-timeout`` goes out
+        unchanged again.
+
+        The proxy keeps the request data it sent for that, up to ``MAX_REPLAY_BYTES``, until the upstream sends
+        anything on the stream or opens the stream's flow-control window. An upstream that refuses a call ignores
+        its stream, while one that opened the window consumed data: if it refuses the call anyway, the call fails.
+
+        :return: whether the call is replayed, or has to fail
+        """
+        if self.cancelled or self._sent is None or self._replays >= MAX_REPLAYS:
+            return False
+        self._replays += 1
+        # the client's window was opened when the data was first sent, so the replayed data doesn't count again.
+        # data the client sent meanwhile is still queued, behind the data already sent, which includes the start of
+        # a partly sent item
+        replayed = [[data, 0, 0] for data in self._sent]
+        if self._requestEnded:
+            replayed.append(END_OF_REQUEST)
+        self._toUpstream.extendleft(reversed(replayed))
+        self._sent = []
+        self._sentBytes = 0
+        self.upstream = None
+        self.streamID = None
+        self._requestEnded = False
+        self._upstreamClosed = False
+        self.pool.acquire(self)
         return True
 
     # upstream -> client
@@ -536,9 +601,13 @@ class _UpstreamConnection(Protocol):
         elif isinstance(event, h2.events.ConnectionTerminated):
             self._goAway(event.last_stream_id)
         elif isinstance(event, h2.events.WindowUpdated):
-            calls = [self.calls.get(event.stream_id)] if event.stream_id else self.calls.values()
-            for call in list(calls):
+            if event.stream_id:
+                call = self.calls.get(event.stream_id)
                 if call is not None:
+                    call.upstreamTookCall()
+                    call.upstreamWindowUpdated()
+            else:
+                for call in list(self.calls.values()):
                     call.upstreamWindowUpdated()
         else:
             if isinstance(event, h2.events.DataReceived):
@@ -563,6 +632,8 @@ class _UpstreamConnection(Protocol):
         call = self.calls.get(getattr(event, "stream_id", None))
         if call is None:
             return
+        if not isinstance(event, h2.events.StreamReset):
+            call.upstreamTookCall()
         if isinstance(event, h2.events.ResponseReceived):
             call.upstreamHeaders(list(event.headers), trailersOnly=event.stream_ended is not None)
         elif isinstance(event, h2.events.DataReceived):
@@ -575,7 +646,8 @@ class _UpstreamConnection(Protocol):
                 self.callFinished(event.stream_id)
         elif isinstance(event, h2.events.StreamReset):
             self.callFinished(event.stream_id)
-            call.upstreamReset(event.error_code)
+            if event.error_code != ErrorCodes.REFUSED_STREAM or not call.replay():
+                call.upstreamReset(event.error_code)
 
     def _acknowledgeConnectionData(self, length: int):
         if length <= 0:
@@ -591,14 +663,19 @@ class _UpstreamConnection(Protocol):
             pass
 
     def _goAway(self, lastStreamID: int | None):
-        """The upstream closes the connection, after the streams up to ``lastStreamID`` finished."""
+        """The upstream closes the connection, after the streams up to ``lastStreamID`` finished. It didn't process
+        the calls above, which are replayed on another connection, or fail."""
         self.goingAway = True
+        refused = []
         for streamID, call in list(self.calls.items()):
             if lastStreamID is None or streamID > lastStreamID:
-                # the upstream didn't process the call
                 self.calls.pop(streamID)
-                call.upstreamFailed("The upstream refused the call")
+                refused.append(call)
+        # out of the pool first, so the replayed calls go to another connection
         self.pool.connectionDraining(self)
+        for call in refused:
+            if not call.replay():
+                call.upstreamFailed("The upstream refused the call")
         if not self.calls:
             self.transport.loseConnection()
 

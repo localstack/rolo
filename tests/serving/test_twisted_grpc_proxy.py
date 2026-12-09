@@ -26,10 +26,16 @@ from rolo.grpc.protocol import encode_message
 from rolo.routing import handler_dispatcher
 from rolo.serving.twisted import TwistedGateway
 from rolo.serving.twisted_grpc import DEFAULT_CONNECTION_WINDOW_SIZE, DEFAULT_STREAM_WINDOW_SIZE
-from rolo.serving.twisted_grpc_proxy import GrpcStreamProxy, _UpstreamConnection, _UpstreamPool
+from rolo.serving.twisted_grpc_proxy import (
+    MAX_REPLAY_BYTES,
+    MAX_REPLAYS,
+    GrpcStreamProxy,
+    _UpstreamConnection,
+    _UpstreamPool,
+)
 from rolo.testing.pytest import get_random_tcp_port
 
-from .test_twisted_grpc import RawH2Client
+from .test_twisted_grpc import RawH2Client, _wait_for_windows
 
 UNLIMITED = [
     ("grpc.max_receive_message_length", -1),
@@ -582,12 +588,14 @@ class TestConnections:
 class ScriptedUpstream:
     """
     An HTTP/2 server for scenarios grpcio can't produce. ``on_event(upstream, conn, sock, event)`` is called for each
-    h2 event. ``goAway`` sends a GOAWAY frame without telling h2, which would refuse to send anything after it.
+    h2 event. ``goAway`` sends a GOAWAY frame without telling h2, which would refuse to send anything after it. The
+    server acknowledges the data it receives as it arrives, unless ``acknowledge`` is turned off.
     """
 
     def __init__(self, on_event, settings: dict = None):
         self.on_event = on_event
         self.settings = settings
+        self.acknowledge = True
         self.port = get_random_tcp_port()
         self.sock = socket.create_server(("127.0.0.1", self.port), backlog=100)
         self.connections = 0
@@ -617,7 +625,7 @@ class ScriptedUpstream:
                 while data := sock.recv(65535):
                     for event in conn.receive_data(data):
                         self.events.append(event)
-                        if isinstance(event, h2.events.DataReceived):
+                        if isinstance(event, h2.events.DataReceived) and self.acknowledge:
                             conn.acknowledge_received_data(
                                 event.flow_controlled_length, event.stream_id
                             )
@@ -862,6 +870,215 @@ class TestUpstreamBehaviour:
         _wait(reset)
         resets = [e.error_code for e in upstream.events if isinstance(e, h2.events.StreamReset)]
         assert resets == [0x5]
+
+
+def _refuse(upstream: ScriptedUpstream, conn, sock, stream_id: int, refusal: str):
+    """Refuses the call on the stream: with a GOAWAY that leaves out the stream, or a REFUSED_STREAM reset."""
+    # what h2 queued goes out first, like the WINDOW_UPDATE frames for the data received so far
+    sock.sendall(conn.data_to_send())
+    if refusal == "goaway":
+        # the client stream before, if any
+        upstream.goAway(sock, last_stream_id=max(0, stream_id - 2))
+    else:
+        conn.reset_stream(stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+
+
+class TestRefusedCalls:
+    """A call the upstream refused without processing it is safe to replay (RFC 9113, section 8.7)."""
+
+    @pytest.mark.parametrize("refusal", ["goaway", "refused-stream"])
+    def test_refused_call_is_replayed(self, scripted_upstream, serve_proxy, raw_client, refusal):
+        refused = set()
+        received = {}
+
+        def on_event(upstream, conn, sock, event):
+            key = (id(conn), getattr(event, "stream_id", None))
+            if isinstance(event, h2.events.DataReceived):
+                received[key] = received.get(key, b"") + event.data
+            elif isinstance(event, h2.events.StreamEnded):
+                if not refused:
+                    # the first attempt, after the upstream received the whole request
+                    refused.add(key)
+                    _refuse(upstream, conn, sock, event.stream_id, refusal)
+                elif key not in refused:
+                    conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                    conn.send_data(event.stream_id, received[key])
+                    conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, encode_message(b"request"), end_stream=True)
+        response = client.response(stream_id)
+
+        # the upstream echoes the request it got on the second attempt
+        assert response.data == encode_message(b"request")
+        assert response.trailers == [(b"grpc-status", b"0")]
+        # a GOAWAY replays the call on a new connection, a REFUSED_STREAM reset on the same one
+        assert upstream.connections == (2 if refusal == "goaway" else 1)
+        assert _ping(client)
+
+    def test_client_data_after_refusal(self, scripted_upstream, serve_proxy, raw_client):
+        """The data the client sends after the upstream refused the call follows the data sent before."""
+        refused = set()
+        received = {}
+
+        def on_event(upstream, conn, sock, event):
+            key = (id(conn), getattr(event, "stream_id", None))
+            if isinstance(event, h2.events.DataReceived):
+                if not refused:
+                    refused.add(key)
+                    _refuse(upstream, conn, sock, event.stream_id, "goaway")
+                elif key not in refused:
+                    received[key] = received.get(key, b"") + event.data
+            elif isinstance(event, h2.events.StreamEnded) and key not in refused:
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_data(event.stream_id, received[key])
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/ClientStreaming")
+        client.send(stream_id, encode_message(b"one"))
+        # the proxy connects again to replay the call
+        deadline = time.monotonic() + 5
+        while upstream.connections < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.send(stream_id, encode_message(b"two"), end_stream=True)
+        response = client.response(stream_id)
+
+        assert response.data == encode_message(b"one") + encode_message(b"two")
+        assert response.trailers == [(b"grpc-status", b"0")]
+
+    def test_refused_while_the_request_waits_for_the_window(
+        self, scripted_upstream, serve_proxy, raw_client
+    ):
+        """The upstream opens the connection's window and refuses the call at once, while the rest of the request
+        waits for the connection's window: the proxy tries to send it on the stream h2 already closed, before it sees
+        the reset, and keeps it for the replay."""
+        refused = set()
+        received = {}
+
+        def on_event(upstream, conn, sock, event):
+            key = (id(conn), getattr(event, "stream_id", None))
+            if isinstance(event, h2.events.DataReceived):
+                received[key] = received.get(key, b"") + event.data
+                if not refused and len(received[key]) == 65535:
+                    # the connection's window is used up, the stream's isn't. both frames go out together
+                    refused.add(key)
+                    conn.increment_flow_control_window(1024 * 1024)
+                    conn.reset_stream(event.stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+                    upstream.acknowledge = True
+            elif isinstance(event, h2.events.StreamEnded) and key not in refused:
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_data(event.stream_id, encode_message(str(len(received[key])).encode()))
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(
+            on_event, settings={h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 1024 * 1024}
+        )
+        upstream.acknowledge = False
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+        # the client sends the whole request at once, so the rest is queued in the proxy when the upstream refuses
+        _wait_for_windows(client)
+        request = encode_message(b"x" * 100_000)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, request, end_stream=True)
+        response = client.response(stream_id)
+
+        # the upstream got the whole request on the second attempt
+        assert response.data == encode_message(str(len(request)).encode())
+        assert response.trailers == [(b"grpc-status", b"0")]
+
+    def test_not_replayed_after_response_headers(self, scripted_upstream, serve_proxy, raw_client):
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.StreamEnded):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                _refuse(upstream, conn, sock, event.stream_id, "goaway")
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, encode_message(b"request"), end_stream=True)
+        response = client.response(stream_id)
+
+        assert (b":status", b"200") in response.headers
+        assert response.reset == h2.errors.ErrorCodes.CANCEL
+        assert upstream.connections == 1
+
+    @pytest.mark.parametrize("refusal", ["goaway", "refused-stream"])
+    def test_replays_are_limited(self, scripted_upstream, serve_proxy, raw_client, refusal):
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.StreamEnded):
+                _refuse(upstream, conn, sock, event.stream_id, refusal)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, encode_message(b"request"), end_stream=True)
+        response = client.response(stream_id)
+
+        attempts = [e for e in upstream.events if isinstance(e, h2.events.RequestReceived)]
+        assert len(attempts) == 1 + MAX_REPLAYS
+        if refusal == "goaway":
+            assert (b"grpc-status", str(StatusCode.UNAVAILABLE.value).encode()) in response.headers
+            assert upstream.connections == 1 + MAX_REPLAYS
+        else:
+            # the REFUSED_STREAM reset is forwarded, like any other reset
+            assert response.reset == h2.errors.ErrorCodes.REFUSED_STREAM
+            assert upstream.connections == 1
+
+    def test_not_replayed_with_too_much_data(self, scripted_upstream, serve_proxy, raw_client):
+        """The proxy keeps at most MAX_REPLAY_BYTES of a call's request data to replay it."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.StreamEnded):
+                _refuse(upstream, conn, sock, event.stream_id, "goaway")
+
+        # a stream window large enough that the upstream doesn't open it for the request
+        upstream = scripted_upstream(
+            on_event, settings={h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 4 * MAX_REPLAY_BYTES}
+        )
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        client.send(stream_id, encode_message(b"x" * MAX_REPLAY_BYTES), end_stream=True, timeout=10)
+        response = client.response(stream_id)
+
+        assert (b"grpc-status", str(StatusCode.UNAVAILABLE.value).encode()) in response.headers
+        assert upstream.connections == 1
+
+    def test_not_replayed_after_the_upstream_opened_the_window(
+        self, scripted_upstream, serve_proxy, raw_client
+    ):
+        """An upstream that opened the stream's window consumed the call's data, so the proxy no longer keeps it."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.StreamEnded):
+                _refuse(upstream, conn, sock, event.stream_id, "goaway")
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary")
+        # more than half of the upstream's 64 KiB window, which it opens again
+        client.send(stream_id, encode_message(b"x" * 100_000), end_stream=True)
+        response = client.response(stream_id)
+
+        assert (b"grpc-status", str(StatusCode.UNAVAILABLE.value).encode()) in response.headers
+        assert upstream.connections == 1
 
 
 class TestUpstreamWindows:
