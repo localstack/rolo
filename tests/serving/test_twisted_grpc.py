@@ -1077,6 +1077,52 @@ class TestRobustness:
             assert response.data == encode_message(b"x" * 200_000)
             assert response.trailers == [(b"grpc-status", b"0")]
 
+    def test_stalled_http_response_does_not_hold_back_grpc(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """twisted queues the whole body of an HTTP response, also beyond the stream's window. Only the part within
+        the stream's window competes for the connection's window: the rest leaves room for gRPC calls."""
+        download_size = 2 * 1024 * 1024
+
+        @route("/download", methods=["GET"])
+        def download(request: Request):
+            return Response(b"x" * download_size)
+
+        @route("/test.Mixed/Unary", methods=["GRPC"])
+        def unary(request: GrpcRequest):
+            request.call.send(request.call.receive())
+            request.call.finish()
+
+        router.add([download, unary])
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+        # a connection window larger than the download stream's window, which the client doesn't open again
+        client.acknowledge = False
+        client.conn.increment_flow_control_window(1024 * 1024 - 65535)
+        client._flush()
+
+        download_stream = client.start(
+            b"/download", method=b"GET", content_type=None, end_stream=True
+        )
+        received = 0
+        deadline = time.monotonic() + 5
+        while received < 65535 and time.monotonic() < deadline:
+            client.read(max(0.01, deadline - time.monotonic()))
+            received = sum(
+                e.flow_controlled_length
+                for e in client.events[download_stream]
+                if isinstance(e, h2.events.DataReceived)
+            )
+        # the download is stalled on its stream's window, with most of its body queued
+        assert received == 65535
+
+        grpc_stream = client.start(b"/test.Mixed/Unary")
+        client.send(grpc_stream, encode_message(b"ping"), end_stream=True)
+        response = client.response(grpc_stream)
+
+        assert response.data == encode_message(b"ping")
+        assert response.trailers == [(b"grpc-status", b"0")]
+
 
 class TestIdleTimeout:
     """twisted times out connections that are idle for the site's ``timeOut``, 60 seconds by default, 1 second

@@ -305,19 +305,31 @@ class GrpcH2Connection(RoloH2Connection):
         connection's window. Data queued beyond a window keeps twisted's sending loop spinning until the client
         opens the window.
 
+        Of the data queued for a stream, only as much as the stream's own window allows counts against the
+        connection's window: the rest can't be sent before the client opens the stream's window. twisted queues the
+        whole body of an HTTP response, also beyond the stream's window, so a stalled download would otherwise hold
+        back the gRPC calls on the same connection.
+
         :param streamID: the ID of the stream
         :return: the number of bytes
         """
         streamQueued = 0
-        totalQueued = 0
+        sendableQueued = 0
         for queuedStreamID, queue in self._outboundStreamQueues.items():
             queued = sum(len(chunk) for chunk in queue if chunk is not _END_STREAM_SENTINEL)
-            totalQueued += queued
             if queuedStreamID == streamID:
                 streamQueued = queued
+            if not queued:
+                continue
+            try:
+                window = self.conn.local_flow_control_window(queuedStreamID)
+            except h2.exceptions.ProtocolError:
+                # h2 has closed the stream, which sends nothing anymore
+                window = 0
+            sendableQueued += min(queued, window)
         return min(
             self.conn.local_flow_control_window(streamID) - streamQueued,
-            self.conn.outbound_flow_control_window - totalQueued,
+            self.conn.outbound_flow_control_window - sendableQueued,
         )
 
     def isSecure(self) -> bool:
