@@ -14,6 +14,7 @@ import h2.connection
 import h2.errors
 import h2.events
 import pytest
+import twisted
 from twisted.internet.address import IPv4Address
 from twisted.python.threadpool import ThreadPool
 from twisted.web import _http2
@@ -28,11 +29,20 @@ from rolo.grpc import CallCancelledError, GrpcError, GrpcRequest, StatusCode
 from rolo.grpc.protocol import encode_message
 from rolo.routing import handler_dispatcher
 from rolo.serving.twisted import PriorKnowledgeHTTPChannelProtocol, TwistedGateway
-from rolo.serving.twisted_grpc import GrpcH2Connection, GrpcStream, TrailersH2Connection
+from rolo.serving.twisted_grpc import (
+    RESET_LIMITS_SUPPORTED,
+    GrpcH2Connection,
+    GrpcStream,
+    TrailersH2Connection,
+)
 from rolo.serving.twisted_h2 import RoloH2Connection
 
 LARGE = 1024 * 1024
 """Larger than the default HTTP/2 flow-control window of 64 KiB, and the 16 KiB frame size."""
+
+requires_reset_limits = pytest.mark.skipif(
+    not RESET_LIMITS_SUPPORTED, reason="twisted limits stream resets from 26.10 on"
+)
 
 
 @pytest.fixture
@@ -1377,10 +1387,15 @@ class TestConnection:
         assert isinstance(connection, GrpcH2Connection)
         assert connection.grpcListener is site.grpcListener
         assert isinstance(connection.conn, TrailersH2Connection)
-        # twisted's reset limits by default
+
+    @requires_reset_limits
+    def test_gateway_keeps_twisted_reset_limits_by_default(self, gateway):
+        connection = TwistedGateway(gateway, grpc=True).buildH2Connection()
+
         assert connection._resetTokenBurst == H2Connection._resetTokenBurst
         assert connection._resetTokenRate == H2Connection._resetTokenRate
 
+    @requires_reset_limits
     @pytest.mark.parametrize("burst, dropped", [(6, False), (5, True)])
     def test_reset_limits_of_gateway(
         self, serve_twisted_tcp_server, raw_client, router, gateway, burst, dropped
@@ -1432,6 +1447,7 @@ class TestConnection:
             assert response.data == encode_message(b"still there")
             assert response.trailers == [(b"grpc-status", b"0")]
 
+    @requires_reset_limits
     def test_reset_limits_are_configurable(self):
         connection = GrpcH2Connection(resetTokenBurst=5, resetTokenRate=1.5)
 
@@ -1455,12 +1471,16 @@ def test_twisted_http2_internals():
         "priority",
         "_outboundStreamQueues",
         "_streamCleanupCallbacks",
-        "_resetTokenBurst",
-        "_resetTokenRate",
-        "_resetTokens",
         "_reactor",
     ):
         assert hasattr(connection, attribute), attribute
+    # the reset limits GrpcH2Connection configures, which twisted added in 26.10. if a later version changes them,
+    # RESET_LIMITS_SUPPORTED turns false, and the gateway's reset limits would be ignored
+    twisted_version = tuple(int(part) for part in twisted.__version__.split(".")[:2])
+    assert RESET_LIMITS_SUPPORTED == (twisted_version >= (26, 10))
+    if RESET_LIMITS_SUPPORTED:
+        for attribute in ("_resetTokenBurst", "_resetTokenRate", "_resetTokens"):
+            assert hasattr(connection, attribute), attribute
     assert type(connection.conn) is h2.connection.H2Connection
     assert hasattr(connection.conn, "config")
     for method in (

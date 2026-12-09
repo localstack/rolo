@@ -135,9 +135,9 @@ with an open gRPC stream pings the client instead, and stays open as long as the
 
 ## Stream resets
 
-Twisted protects HTTP/2 connections against floods of stream resets (Rapid Reset, CVE-2023-44487): a client that
-resets more streams than a burst limit allows, or more per second than a rate limit allows in the long run, loses the
-connection, with all calls on it.
+Twisted 26.10 and later protect HTTP/2 connections against floods of stream resets (Rapid Reset, CVE-2023-44487):
+a client that resets more streams than a burst limit allows, or more per second than a rate limit allows in the long
+run, loses the connection, with all calls on it.
 gRPC clients reset a stream for each call they cancel, and each deadline they enforce themselves, so a client that
 cancels many calls on one connection can run into these limits.
 `TwistedGateway` keeps Twisted's limits by default, and lets you change them for connections that serve gRPC:
@@ -147,6 +147,8 @@ site = TwistedGateway(gateway, grpc=True)
 site.resetTokenBurst = 10_000
 site.resetTokenRate = 1_000
 ```
+
+Older versions of Twisted don't limit stream resets at all, and ignore these settings.
 
 ## Threads
 

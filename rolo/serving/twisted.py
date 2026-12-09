@@ -756,11 +756,15 @@ class TwistedGateway(Site):
     resetTokenBurst: int | None = None
     """The number of stream resets a client may send in a burst on an HTTP/2 connection that serves gRPC, before
     twisted's Rapid Reset protection (CVE-2023-44487) drops the connection. gRPC clients reset a stream for every
-    call they cancel and every deadline they enforce themselves. ``None`` keeps twisted's default."""
+    call they cancel and every deadline they enforce themselves. ``None`` keeps twisted's default.
+
+    twisted has this protection from 26.10 on. Older versions don't limit stream resets at all, and ignore this, see
+    ``rolo.serving.twisted_grpc.RESET_LIMITS_SUPPORTED``."""
 
     resetTokenRate: float | None = None
     """The number of stream resets per second a client may send in the long run on an HTTP/2 connection that serves
-    gRPC, see ``resetTokenBurst``. ``None`` keeps twisted's default."""
+    gRPC, see ``resetTokenBurst``, which also says which twisted versions honor it. ``None`` keeps twisted's
+    default."""
 
     def __init__(self, gateway: Gateway, grpc: bool = False):
         """

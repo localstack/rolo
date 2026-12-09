@@ -112,6 +112,12 @@ class TrailersH2Connection(ClampedWindowH2Connection):
         return events
 
 
+RESET_LIMITS_SUPPORTED = hasattr(RoloH2Connection, "_resetTokenBurst")
+"""Whether twisted limits the stream resets a client sends on an HTTP/2 connection (Rapid Reset, CVE-2023-44487),
+which it does from 26.10 on. Older versions don't limit them at all, so ``GrpcH2Connection`` has no limits to
+configure."""
+
+
 class GrpcH2Connection(RoloH2Connection):
     """
     A ``RoloH2Connection`` that serves gRPC calls itself, and all other requests as twisted does. A request is a gRPC
@@ -125,7 +131,7 @@ class GrpcH2Connection(RoloH2Connection):
       the connection.
     * makes the limits of twisted's Rapid Reset protection (CVE-2023-44487) configurable, since gRPC clients reset a
       stream for every cancelled call or exceeded deadline. ``TwistedGateway`` passes its ``resetTokenBurst`` and
-      ``resetTokenRate`` on.
+      ``resetTokenRate`` on. twisted has these limits from 26.10 on, see ``RESET_LIMITS_SUPPORTED``.
     * keeps connections with open gRPC streams from timing out while the client is still there, see
       ``timeoutConnection``.
     """
@@ -149,9 +155,9 @@ class GrpcH2Connection(RoloH2Connection):
         :param grpcListener: the listener that handles gRPC calls
         :param threadpool: the threadpool the listener runs in, by default the reactor's
         :param resetTokenBurst: the number of stream resets the client may send in a burst, see
-            ``H2Connection._resetTokenBurst``
+            ``H2Connection._resetTokenBurst``. Ignored before twisted 26.10, see ``RESET_LIMITS_SUPPORTED``.
         :param resetTokenRate: the number of stream resets per second the client may send in the long run, see
-            ``H2Connection._resetTokenRate``
+            ``H2Connection._resetTokenRate``. Ignored before twisted 26.10.
         """
         if resetTokenBurst is not None:
             self._resetTokenBurst = resetTokenBurst
