@@ -203,3 +203,5 @@ that wait.
 So once the threadpool is being stopped, such a call ends within half a second of waiting, with an `UNAVAILABLE`
 status (or a reset, if response data is still queued), and the blocking operation raises a `CallCancelledError`.
 Calls that don't wait for the client finish as usual.
+The callbacks of `call.add_done_callback` run in a thread of the threadpool, and in a thread of their own for the
+calls that end while the threadpool is being stopped, since it accepts no more work then.

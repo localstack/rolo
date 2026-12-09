@@ -848,7 +848,38 @@ class GrpcStream:
             self._doneCallbacks.append(fn)
 
     def _runCallback(self, fn: t.Callable[[], None]):
-        self._threadpool.callInThread(_callSafely, fn)
+        _runDoneCallback(self._threadpool, fn, name=f"grpc-done-callback-{self.streamID}")
+
+
+def _runDoneCallback(threadpool, fn: t.Callable[[], None], name: str):
+    """
+    Runs a done callback in a worker thread of the threadpool. twisted's ``ThreadPool.stop`` marks the pool as joined
+    before it waits for its threads, and from then on drops the work handed to it, while the reactor still ends calls:
+    then the callback runs in a thread of its own. The pool still does the work it accepted before, so if it was marked
+    as joined while the callback was handed to it, whichever of the two threads gets to the callback first runs it.
+
+    :param threadpool: the threadpool the call's handler ran in
+    :param fn: the callback
+    :param name: the name of the thread of its own, if the callback needs one
+    """
+    once = _Once(fn)
+    threadpool.callInThread(once)
+    if getattr(threadpool, "joined", False):
+        threading.Thread(target=once, name=name).start()
+
+
+class _Once:
+    """Calls a done callback once, from the first thread that calls this."""
+
+    def __init__(self, fn: t.Callable[[], None]):
+        self._fn: t.Callable[[], None] | None = fn
+        self._lock = threading.Lock()
+
+    def __call__(self):
+        with self._lock:
+            fn, self._fn = self._fn, None
+        if fn is not None:
+            _callSafely(fn)
 
 
 def _callSafely(fn: t.Callable[[], None]):

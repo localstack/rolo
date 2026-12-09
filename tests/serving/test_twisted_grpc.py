@@ -36,6 +36,7 @@ from rolo.serving.twisted_grpc import (
     GrpcH2Connection,
     GrpcStream,
     TrailersH2Connection,
+    _runDoneCallback,
 )
 from rolo.serving.twisted_h2 import RoloH2Connection
 
@@ -1401,6 +1402,54 @@ def _stop_threadpool(threadpool: ThreadPool, timeout: float) -> bool:
     return not stopper.is_alive()
 
 
+class _StoppingThreadPool:
+    """Like twisted's ``ThreadPool``: drops the work handed to it once it's marked as joined, and still does the work
+    it accepted before, which a test runs with ``runAccepted``. ``joinOnAccept`` marks it as joined right after it
+    accepted work, like a ``stop`` in another thread."""
+
+    def __init__(self, joined: bool = False, joinOnAccept: bool = False):
+        self.joined = joined
+        self.joinOnAccept = joinOnAccept
+        self.accepted = []
+
+    def callInThread(self, fn, *args):
+        if self.joined:
+            return
+        self.accepted.append((fn, args))
+        if self.joinOnAccept:
+            self.joined = True
+
+    def runAccepted(self):
+        for fn, args in self.accepted:
+            fn(*args)
+
+
+class TestDoneCallbacks:
+    @staticmethod
+    def _run(threadpool: _StoppingThreadPool) -> list:
+        calls = []
+        _runDoneCallback(
+            threadpool, lambda: calls.append(threading.current_thread().name), "own-thread"
+        )
+        threadpool.runAccepted()
+        for thread in threading.enumerate():
+            if thread.name == "own-thread":
+                thread.join(5)
+        return calls
+
+    def test_threadpool_runs_callback(self):
+        assert self._run(_StoppingThreadPool()) == [threading.current_thread().name]
+
+    def test_own_thread_once_threadpool_is_joined(self):
+        assert self._run(_StoppingThreadPool(joined=True)) == ["own-thread"]
+
+    def test_threadpool_joined_meanwhile(self):
+        """Both the threadpool and a thread of its own get the callback, which runs once."""
+        calls = self._run(_StoppingThreadPool(joinOnAccept=True))
+
+        assert len(calls) == 1
+
+
 class TestShutdown:
     """A server that stops the threadpool before the reactor waits for the handlers' threads, which mustn't wait for
     the client."""
@@ -1408,11 +1457,15 @@ class TestShutdown:
     def test_waiting_for_the_client_ends(
         self, serve_twisted_tcp_server, router, gateway, own_threadpool
     ):
+        """The call ends once the threadpool was marked as joined, which drops any work handed to it: the done
+        callbacks still run."""
         outcome = {}
         receiving = threading.Event()
+        callback_called = threading.Event()
 
         @route("/test.Shutdown/Bidi", methods=["GRPC"])
         def bidi(request: GrpcRequest):
+            request.call.add_done_callback(lambda call: callback_called.set())
             receiving.set()
             try:
                 request.call.receive()
@@ -1440,6 +1493,7 @@ class TestShutdown:
         assert e.value.code() == grpc.StatusCode.UNAVAILABLE
         assert e.value.details() == "Server shutting down"
         assert outcome["error"].code == StatusCode.UNAVAILABLE
+        _wait(callback_called)
 
     def test_waiting_for_the_client_to_read_ends(
         self, serve_twisted_tcp_server, raw_client, router, gateway, own_threadpool
@@ -1474,12 +1528,15 @@ class TestShutdown:
     def test_calls_that_dont_wait_finish(
         self, serve_twisted_tcp_server, router, gateway, own_threadpool
     ):
-        """Only waiting is cut short: a call whose handler is busy while the threadpool is being stopped finishes."""
+        """Only waiting is cut short: a call whose handler is busy while the threadpool is being stopped finishes, and
+        its done callbacks run."""
         busy = threading.Event()
         release = threading.Event()
+        callback_called = threading.Event()
 
         @route("/test.Shutdown/Unary", methods=["GRPC"])
         def unary(request: GrpcRequest):
+            request.call.add_done_callback(lambda call: callback_called.set())
             message = request.call.receive()
             busy.set()
             release.wait(5)
@@ -1501,6 +1558,7 @@ class TestShutdown:
             assert future.result() == b"hello"
             stopper.join(5)
             assert not stopper.is_alive()
+            _wait(callback_called)
 
 
 class TestMixedConnection:
