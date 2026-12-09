@@ -40,6 +40,10 @@ from rolo.serving.twisted_grpc import (
 )
 from rolo.serving.twisted_h2 import RoloH2Connection
 
+GRPCIO_TIMEOUT_ROUNDING = 1.02
+"""How much longer than its timeout the deadline may be that grpcio sends in the grpc-timeout header, at most: it rounds
+the timeout up, like to 501m for 0.5 seconds, and 5010m for 5 seconds."""
+
 LARGE = 2 * 1024 * 1024
 """Larger than the flow-control windows of a stream (HTTP/2's default 64 KiB, and the 1 MiB of a stream that serves
 gRPC), and the 16 KiB frame size."""
@@ -448,7 +452,9 @@ class TestCancellation:
 
         assert e.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
         _wait(done)
-        assert 0 < outcome["time_remaining"] <= 0.5
+        # grpcio rounds the timeout up when it encodes the grpc-timeout header, like 501m for 0.5 seconds, so the server
+        # may get a bit more than the client's timeout
+        assert 0 < outcome["time_remaining"] <= 0.5 * GRPCIO_TIMEOUT_ROUNDING
         # the client resets the stream on its own deadline, which may arrive before the server's timer fires
         assert outcome["error"].code in (StatusCode.DEADLINE_EXCEEDED, StatusCode.CANCELLED)
 

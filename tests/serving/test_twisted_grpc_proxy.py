@@ -35,7 +35,7 @@ from rolo.serving.twisted_grpc_proxy import (
 )
 from rolo.testing.pytest import get_random_tcp_port
 
-from .test_twisted_grpc import RawH2Client, _wait_for_windows
+from .test_twisted_grpc import GRPCIO_TIMEOUT_ROUNDING, RawH2Client, _wait_for_windows
 
 UNLIMITED = [
     ("grpc.max_receive_message_length", -1),
@@ -207,8 +207,8 @@ class TestStreamingModes:
             (m.key, m.value) for m in call.trailing_metadata()
         ]
         assert servicer.metadata["x-custom"] == "value"
-        # the client's deadline reaches the upstream
-        assert 0 < servicer.time_remaining <= 5
+        # the client's deadline reaches the upstream, which grpcio rounded up when it encoded it
+        assert 0 < servicer.time_remaining <= 5 * GRPCIO_TIMEOUT_ROUNDING
 
     def test_server_streaming_with_early_cancel(self, grpcio_upstream, serve_proxy, channel_to):
         """The client's cancellation reaches the upstream, which stops streaming."""
