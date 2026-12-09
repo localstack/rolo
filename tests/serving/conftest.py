@@ -8,8 +8,6 @@ from cryptography.x509.oid import NameOID
 from twisted.internet import ssl
 from twisted.protocols.tls import TLSMemoryBIOFactory
 
-from rolo.testing.pytest import _ServerInfo, get_random_tcp_port, wait_server_is_up
-
 
 @pytest.fixture(scope="module")
 def self_signed_cert() -> tuple[bytes, bytes]:
@@ -37,10 +35,9 @@ def self_signed_cert() -> tuple[bytes, bytes]:
 
 
 @pytest.fixture
-def serve_twisted_tls_server(twisted_reactor, self_signed_cert):
+def serve_twisted_tls_server(serve_twisted_tcp_server, self_signed_cert):
     """Like ``serve_twisted_tcp_server``, but serves the protocol factory over TLS. The server accepts ``h2`` and
     ``http/1.1`` via ALPN."""
-    ports = []
 
     def _create(protocol_factory, scheme: str = "https"):
         cert_pem, key_pem = self_signed_cert
@@ -50,15 +47,8 @@ def serve_twisted_tls_server(twisted_reactor, self_signed_cert):
             certificate=certificate.original,
             acceptableProtocols=[b"h2", b"http/1.1"],
         )
-        factory = TLSMemoryBIOFactory(options, False, protocol_factory)
-
-        port = get_random_tcp_port()
-        ports.append(twisted_reactor.listenTCP(port, factory))
-        srv = _ServerInfo("localhost", port, f"{scheme}://localhost:{port}")
-        assert wait_server_is_up(srv), f"gave up waiting for {srv}"
+        srv = serve_twisted_tcp_server(TLSMemoryBIOFactory(options, False, protocol_factory))
+        srv.url = f"{scheme}://{srv.host}:{srv.port}"
         return srv
 
-    yield _create
-
-    for _port in ports:
-        _port.stopListening()
+    return _create
