@@ -30,6 +30,8 @@ from rolo.grpc.protocol import encode_message
 from rolo.routing import handler_dispatcher
 from rolo.serving.twisted import PriorKnowledgeHTTPChannelProtocol, TwistedGateway
 from rolo.serving.twisted_grpc import (
+    DEFAULT_CONNECTION_WINDOW_SIZE,
+    DEFAULT_STREAM_WINDOW_SIZE,
     RESET_LIMITS_SUPPORTED,
     GrpcH2Connection,
     GrpcStream,
@@ -37,8 +39,9 @@ from rolo.serving.twisted_grpc import (
 )
 from rolo.serving.twisted_h2 import RoloH2Connection
 
-LARGE = 1024 * 1024
-"""Larger than the default HTTP/2 flow-control window of 64 KiB, and the 16 KiB frame size."""
+LARGE = 2 * 1024 * 1024
+"""Larger than the flow-control windows of a stream (HTTP/2's default 64 KiB, and the 1 MiB of a stream that serves
+gRPC), and the 16 KiB frame size."""
 
 requires_reset_limits = pytest.mark.skipif(
     not RESET_LIMITS_SUPPORTED, reason="twisted limits stream resets from 26.10 on"
@@ -221,6 +224,22 @@ def raw_client():
 
 def _wait(event: threading.Event, timeout: float = 5):
     assert event.wait(timeout), "timed out waiting for the server"
+
+
+def _wait_for_windows(
+    client: RawH2Client, connection_window_opened: bool = True, timeout: float = 5
+):
+    """Reads until the server's SETTINGS frame arrived, and the WINDOW_UPDATE frame that opens the connection's
+    window, if ``connection_window_opened``."""
+
+    def received(event_type) -> bool:
+        return any(isinstance(e, event_type) for e in client.events[0])
+
+    end = time.monotonic() + timeout
+    while not received(h2.events.RemoteSettingsChanged) or (
+        connection_window_opened and not received(h2.events.WindowUpdated)
+    ):
+        client.read(max(0.01, end - time.monotonic()))
 
 
 class TestStreamingModes:
@@ -530,7 +549,11 @@ class TestFlowControl:
             return {"length": len(request.get_data())}
 
         router.add([upload, echo])
-        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        site = TwistedGateway(gateway, grpc=True)
+        # windows of the same size: filling the stream's window exhausts the connection's window too
+        site.streamWindowSize = 65535
+        site.connectionWindowSize = 65535
+        server = serve_twisted_tcp_server(site)
         client = raw_client(server.port)
 
         grpc_stream = client.start(b"/test.Slow/Upload")
@@ -553,6 +576,137 @@ class TestFlowControl:
         response = client.response(grpc_stream, timeout=10)
         assert (b"grpc-status", b"0") in response.headers
         assert received == [b"x" * (3 * 65535)]
+
+    @pytest.mark.parametrize(
+        "stream_window, connection_window",
+        [(None, None), (256 * 1024, 2 * 1024 * 1024), (65535, 65535)],
+        ids=["defaults", "configured", "http2-defaults"],
+    )
+    def test_receive_windows(
+        self, serve_twisted_tcp_server, raw_client, gateway, stream_window, connection_window
+    ):
+        """The server advertises the streams' window in its first SETTINGS frame, and opens the connection's window
+        with a WINDOW_UPDATE frame right after, since SETTINGS can't change it."""
+        site = TwistedGateway(gateway, grpc=True)
+        site.streamWindowSize = stream_window
+        site.connectionWindowSize = connection_window
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+        expected_stream_window = stream_window or DEFAULT_STREAM_WINDOW_SIZE
+        expected_connection_window = connection_window or DEFAULT_CONNECTION_WINDOW_SIZE
+
+        _wait_for_windows(client, connection_window_opened=expected_connection_window > 65535)
+        client._read_pending()
+
+        assert client.conn.remote_settings.initial_window_size == expected_stream_window
+        assert client.conn.outbound_flow_control_window == expected_connection_window
+        stream_id = client.start(b"/test.Window/Any")
+        assert client.conn.local_flow_control_window(stream_id) == expected_stream_window
+
+    def test_client_sends_a_stream_window_ahead_of_the_handler(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """The server holds as much of a call's data as the stream's window allows until the handler reads. h2 would
+        end the connection with a FLOW_CONTROL_ERROR if its view of the window were smaller than what the server
+        advertised."""
+        release = threading.Event()
+        received = []
+
+        @route("/test.Window/Upload", methods=["GRPC"])
+        def upload(request: GrpcRequest):
+            release.wait(10)
+            received.extend(request.call)
+            request.call.finish()
+
+        router.add(upload)
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        stream_id = client.start(b"/test.Window/Upload")
+        message = encode_message(b"x" * LARGE)
+
+        client.send(stream_id, message[:DEFAULT_STREAM_WINDOW_SIZE])
+        client._read_pending()
+
+        # the handler hasn't read: the stream's window is used up, the connection's window isn't
+        assert client.conn.local_flow_control_window(stream_id) == 0
+        assert client.conn.outbound_flow_control_window > 0
+        assert not [e for e in client.events[stream_id] if isinstance(e, h2.events.WindowUpdated)]
+        assert not [e for e in client.events[0] if isinstance(e, h2.events.ConnectionTerminated)]
+
+        release.set()
+        client.send(stream_id, message[DEFAULT_STREAM_WINDOW_SIZE:], end_stream=True, timeout=10)
+        response = client.response(stream_id, timeout=10)
+        assert (b"grpc-status", b"0") in response.headers
+        assert received == [b"x" * LARGE]
+
+    def test_window_updates_scale_with_the_windows(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """The server opens a stream's window once the handler consumed half of it, and the connection's window once a
+        quarter of it arrived: an upload of 8 MiB takes a few dozen WINDOW_UPDATE frames, not hundreds."""
+
+        @route("/test.Window/Upload", methods=["GRPC"])
+        def upload(request: GrpcRequest):
+            request.call.send(str(sum(len(m) for m in request.call)).encode())
+            request.call.finish()
+
+        router.add(upload)
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        stream_id = client.start(b"/test.Window/Upload")
+        size = 8 * 1024 * 1024
+        body = encode_message(b"x" * LARGE) * (size // LARGE)
+
+        client.send(stream_id, body, end_stream=True, timeout=10)
+        response = client.response(stream_id, timeout=10)
+
+        assert response.data == encode_message(str(size).encode())
+
+        def updates(stream: int) -> int:
+            return len([e for e in client.events[stream] if isinstance(e, h2.events.WindowUpdated)])
+
+        # one WINDOW_UPDATE per 1 MiB of the connection's 4 MiB window, after the one that opened it
+        assert updates(0) <= 1 + len(body) // (DEFAULT_CONNECTION_WINDOW_SIZE // 4)
+        # one per 512 KiB of the stream's 1 MiB window at most, fewer if the handler consumes more at once
+        assert updates(stream_id) <= len(body) // (DEFAULT_STREAM_WINDOW_SIZE // 2)
+
+    def test_http_upload_on_grpc_connection(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """Other requests on a connection that serves gRPC get the same windows, which twisted opens as it reads
+        the body, also beyond the connection's window."""
+
+        @route("/upload", methods=["POST"])
+        def upload(request: Request):
+            return {"length": len(request.get_data())}
+
+        router.add(upload)
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        size = DEFAULT_CONNECTION_WINDOW_SIZE + DEFAULT_STREAM_WINDOW_SIZE
+
+        stream_id = client.start(
+            b"/upload", method=b"POST", content_type=b"application/octet-stream"
+        )
+        client.send(stream_id, b"x" * size, end_stream=True, timeout=10)
+        response = client.response(stream_id, timeout=10)
+
+        assert json.loads(response.data) == {"length": size}
+
+    @pytest.mark.parametrize("size", [65534, 2**31])
+    def test_window_size_out_of_range(self, gateway, size):
+        with pytest.raises(ValueError, match="streamWindowSize"):
+            GrpcH2Connection(streamWindowSize=size)
+        with pytest.raises(ValueError, match="connectionWindowSize"):
+            GrpcH2Connection(connectionWindowSize=size)
+
+        site = TwistedGateway(gateway, grpc=True)
+        site.connectionWindowSize = size
+        with pytest.raises(ValueError, match="connectionWindowSize"):
+            site.buildH2Connection()
 
     def test_message_size_limit(self, serve_grpc_h2c, router, gateway):
         @route("/test.Limit/Unary", methods=["GRPC"])

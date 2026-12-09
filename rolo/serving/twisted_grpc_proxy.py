@@ -25,12 +25,15 @@ from rolo.grpc.request import GrpcRequest
 from rolo.grpc.status import StatusCode
 
 from .twisted_grpc import (
+    DEFAULT_CONNECTION_WINDOW_SIZE,
+    DEFAULT_STREAM_WINDOW_SIZE,
     END_OF_REQUEST,
     STREAM_CLOSED,
     ErrorCodes,
     GrpcStream,
     TwistedGrpcStreamAdapter,
 )
+from .twisted_h2 import advertise_stream_window, check_window_size, open_connection_window
 
 LOG = logging.getLogger(__name__)
 
@@ -54,22 +57,45 @@ class GrpcStreamProxy:
     stream is reset with ``CANCEL`` otherwise.
 
     A connection carries as many concurrent calls as the upstream allows with ``SETTINGS_MAX_CONCURRENT_STREAMS``,
-    the proxy opens more connections as needed.
+    the proxy opens more connections as needed. The connections receive with the same flow-control windows as the
+    connections that serve gRPC, see ``GrpcH2Connection.streamWindowSize`` and ``connectionWindowSize``.
     """
 
-    def __init__(self, upstream: str, reactor=None, connect_timeout: float = 10):
+    def __init__(
+        self,
+        upstream: str,
+        reactor=None,
+        connect_timeout: float = 10,
+        stream_window_size: int = DEFAULT_STREAM_WINDOW_SIZE,
+        connection_window_size: int = DEFAULT_CONNECTION_WINDOW_SIZE,
+    ):
         """
         :param upstream: the URL of the upstream server, like ``http://127.0.0.1:50051``
         :param reactor: the reactor, by default the global one
         :param connect_timeout: the seconds to wait for a connection to the upstream to be established
+        :param stream_window_size: the receive window of each stream to the upstream in bytes: how much of a response
+            the upstream may send before the client took it. A call whose client doesn't read holds up to this much.
+        :param connection_window_size: the receive window of each connection to the upstream in bytes, which all its
+            streams share
+        :raises ValueError: if the upstream isn't a cleartext HTTP URL, or a window is smaller than HTTP/2's default
+            65,535 bytes, or larger than HTTP/2 allows
         """
         url = urlsplit(upstream)
         if url.scheme != "http" or not url.hostname:
             raise ValueError(f"unsupported upstream {upstream!r}, expected http://<host>:<port>")
+        check_window_size("stream_window_size", stream_window_size)
+        check_window_size("connection_window_size", connection_window_size)
         if reactor is None:
             from twisted.internet import reactor
         self._reactor = reactor
-        self._pool = _UpstreamPool(url.hostname, url.port or 80, reactor, connect_timeout)
+        self._pool = _UpstreamPool(
+            url.hostname,
+            url.port or 80,
+            reactor,
+            connect_timeout,
+            streamWindowSize=stream_window_size,
+            connectionWindowSize=connection_window_size,
+        )
 
     def forward(self, request: GrpcRequest):
         """
@@ -421,13 +447,15 @@ class _DrainingH2Connection(h2.connection.H2Connection):
 class _UpstreamConnection(Protocol):
     """An HTTP/2 client connection to the upstream, which carries the streams of forwarded calls."""
 
-    connectionWindowAckThreshold = 65535 // 4
-
     def __init__(self, pool: "_UpstreamPool"):
         self.pool = pool
         self.conn = _DrainingH2Connection(
             h2.config.H2Configuration(client_side=True, header_encoding=None)
         )
+        advertise_stream_window(self.conn, pool.streamWindowSize)
+        self.connectionWindowAckThreshold = pool.connectionWindowSize // 4
+        """The number of received bytes after which the connection's flow-control window is opened, like
+        ``GrpcH2Connection.connectionWindowAckThreshold``."""
         self.calls: dict[int, _ForwardedCall] = {}
         self.ready = False
         """Whether the upstream's SETTINGS arrived, which tell how many concurrent streams it accepts."""
@@ -444,6 +472,7 @@ class _UpstreamConnection(Protocol):
         if ITCPTransport.providedBy(self.transport):
             self.transport.setTcpNoDelay(True)
         self.conn.initiate_connection()
+        open_connection_window(self.conn, self.pool.connectionWindowSize)
         self.flush()
         self._readyTimeout = self.pool.reactor.callLater(
             self.pool.connectTimeout, self.transport.abortConnection
@@ -597,13 +626,22 @@ class _UpstreamPool:
     """The connections to one upstream, and the calls waiting for room on one of them."""
 
     def __init__(
-        self, host: str, port: int, reactor, connectTimeout: float, maxConnections: int = 100
+        self,
+        host: str,
+        port: int,
+        reactor,
+        connectTimeout: float,
+        maxConnections: int = 100,
+        streamWindowSize: int = DEFAULT_STREAM_WINDOW_SIZE,
+        connectionWindowSize: int = DEFAULT_CONNECTION_WINDOW_SIZE,
     ):
         self.host = host
         self.port = port
         self.reactor = reactor
         self.connectTimeout = connectTimeout
         self.maxConnections = maxConnections
+        self.streamWindowSize = streamWindowSize
+        self.connectionWindowSize = connectionWindowSize
         self.connections: list[_UpstreamConnection] = []
         self.connecting: list[_UpstreamConnection] = []
         self.draining: list[_UpstreamConnection] = []

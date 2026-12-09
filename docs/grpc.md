@@ -150,6 +150,34 @@ site.resetTokenRate = 1_000
 
 Older versions of Twisted don't limit stream resets at all, and ignore these settings.
 
+## Flow control
+
+HTTP/2 flow control limits how much a client may send before the server acknowledges it, with a window for each
+stream and one for the connection, which all its streams share.
+HTTP/2's default window is 64 KiB, and an upload gets at most one window per round trip: 64 KiB windows limit an
+upload to about 6 MiB/s for a client 10 ms away.
+Connections that serve gRPC therefore receive with a window of 1 MiB for each stream and 4 MiB for the connection,
+like grpc-java and Go's HTTP/2 server.
+The data of a call is acknowledged on the stream once the handler consumed it, and on the connection as it arrives,
+so a handler that reads slowly holds back its own call, but not the others on the connection.
+
+The stream's window also bounds how much the server holds for a handler that doesn't read: up to one window for each
+call, and a connection carries up to 100 concurrent calls.
+`TwistedGateway` lets you change the windows, between 65,535 bytes (HTTP/2's default) and 2,147,483,647 bytes:
+
+```python
+site = TwistedGateway(gateway, grpc=True)
+site.streamWindowSize = 64 * 1024
+site.connectionWindowSize = 1024 * 1024
+```
+
+Smaller windows hold less data for slow handlers, and make uploads slower.
+Envoy, for example, recommends the windows above for proxies that face untrusted clients.
+The other requests on a connection that serves gRPC get the same windows, while a gateway without gRPC keeps
+Twisted's 64 KiB.
+`GrpcStreamProxy` receives the upstream's responses with the same windows, which its `stream_window_size` and
+`connection_window_size` arguments change.
+
 ## Threads
 
 Each gRPC call runs in a thread of the reactor's threadpool for its whole lifetime, like websockets do, unless it is

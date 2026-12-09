@@ -766,6 +766,19 @@ class TwistedGateway(Site):
     gRPC, see ``resetTokenBurst``, which also says which twisted versions honor it. ``None`` keeps twisted's
     default."""
 
+    streamWindowSize: int | None = None
+    """The receive window of each stream on an HTTP/2 connection that serves gRPC, in bytes: how much a client may
+    send on a call before the handler consumed it. Larger windows make uploads faster, since an upload gets at most
+    about one window per round trip, but a handler that doesn't read holds up to one window, for each of the up to
+    100 concurrent calls of a connection. Between 65,535 (HTTP/2's default) and 2,147,483,647. ``None`` keeps the
+    default of 1 MiB, see ``rolo.serving.twisted_grpc.GrpcH2Connection.streamWindowSize``."""
+
+    connectionWindowSize: int | None = None
+    """The receive window of an HTTP/2 connection that serves gRPC, in bytes, which all calls on the connection share:
+    their uploads together get at most about one window per round trip. Between 65,535 (HTTP/2's default) and
+    2,147,483,647. ``None`` keeps the default of 4 MiB, see
+    ``rolo.serving.twisted_grpc.GrpcH2Connection.connectionWindowSize``."""
+
     def __init__(self, gateway: Gateway, grpc: bool = False):
         """
         :param gateway: the gateway to serve
@@ -786,6 +799,7 @@ class TwistedGateway(Site):
         ``PriorKnowledgeHTTPChannelProtocol``.
 
         :return: a ``GrpcH2Connection`` if gRPC serving is enabled, otherwise a ``RoloH2Connection``
+        :raises ValueError: if ``streamWindowSize`` or ``connectionWindowSize`` is out of range
         """
         if self.grpcListener is None:
             return RoloH2Connection()
@@ -794,4 +808,6 @@ class TwistedGateway(Site):
             threadpool=reactor.getThreadPool(),
             resetTokenBurst=self.resetTokenBurst,
             resetTokenRate=self.resetTokenRate,
+            streamWindowSize=self.streamWindowSize,
+            connectionWindowSize=self.connectionWindowSize,
         )

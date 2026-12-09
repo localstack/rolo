@@ -25,6 +25,7 @@ from rolo.grpc import GrpcRequest, StatusCode
 from rolo.grpc.protocol import encode_message
 from rolo.routing import handler_dispatcher
 from rolo.serving.twisted import TwistedGateway
+from rolo.serving.twisted_grpc import DEFAULT_CONNECTION_WINDOW_SIZE, DEFAULT_STREAM_WINDOW_SIZE
 from rolo.serving.twisted_grpc_proxy import GrpcStreamProxy, _UpstreamConnection, _UpstreamPool
 from rolo.testing.pytest import get_random_tcp_port
 
@@ -120,8 +121,8 @@ def serve_proxy(serve_twisted_tcp_server):
     """Serves a gateway that forwards all gRPC calls to the given upstream, and returns the server and the proxy."""
     proxies = []
 
-    def _serve(upstream: str, on_done=None, timeout: float = None):
-        proxy = GrpcStreamProxy(upstream, connect_timeout=2)
+    def _serve(upstream: str, on_done=None, timeout: float = None, **proxy_options):
+        proxy = GrpcStreamProxy(upstream, connect_timeout=2, **proxy_options)
         proxies.append(proxy)
         router = Router(handler_dispatcher())
 
@@ -861,3 +862,63 @@ class TestUpstreamBehaviour:
         _wait(reset)
         resets = [e.error_code for e in upstream.events if isinstance(e, h2.events.StreamReset)]
         assert resets == [0x5]
+
+
+class TestUpstreamWindows:
+    @pytest.mark.parametrize(
+        "options, stream_window, connection_window",
+        [
+            ({}, DEFAULT_STREAM_WINDOW_SIZE, DEFAULT_CONNECTION_WINDOW_SIZE),
+            (
+                {"stream_window_size": 256 * 1024, "connection_window_size": 65535},
+                256 * 1024,
+                65535,
+            ),
+        ],
+        ids=["defaults", "configured"],
+    )
+    def test_receive_windows(
+        self, scripted_upstream, serve_proxy, raw_client, options, stream_window, connection_window
+    ):
+        """The connections to the upstream receive with the same windows as the connections that serve gRPC: the
+        streams' window in the first SETTINGS frame, and the connection's window in a WINDOW_UPDATE frame."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(on_event)
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}", **options)
+        client = raw_client(server.port)
+
+        stream_id = client.start(b"/test.Scripted/Unary", end_stream=True)
+        response = client.response(stream_id)
+
+        assert response.trailers == [(b"grpc-status", b"0")]
+        settings = [e for e in upstream.events if isinstance(e, h2.events.RemoteSettingsChanged)]
+        initial_window = settings[0].changed_settings.get(
+            h2.settings.SettingCodes.INITIAL_WINDOW_SIZE
+        )
+        assert (initial_window.new_value if initial_window else 65535) == stream_window
+        updates = [
+            e.delta
+            for e in upstream.events
+            if isinstance(e, h2.events.WindowUpdated) and e.stream_id == 0
+        ]
+        assert 65535 + sum(updates) == connection_window
+
+    def test_connection_window_ack_threshold(self):
+        """Like a connection that serves gRPC, the proxy opens the connection's window once a quarter of it arrived."""
+        pool = _UpstreamPool(
+            "127.0.0.1", 1, Clock(), connectTimeout=1, connectionWindowSize=8 * 1024 * 1024
+        )
+
+        assert _UpstreamConnection(pool).connectionWindowAckThreshold == 2 * 1024 * 1024
+
+    @pytest.mark.parametrize("size", [65534, 2**31])
+    def test_window_size_out_of_range(self, size):
+        with pytest.raises(ValueError, match="stream_window_size"):
+            GrpcStreamProxy("http://127.0.0.1:1", stream_window_size=size)
+        with pytest.raises(ValueError, match="connection_window_size"):
+            GrpcStreamProxy("http://127.0.0.1:1", connection_window_size=size)

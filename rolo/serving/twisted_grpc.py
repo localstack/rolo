@@ -44,7 +44,13 @@ from rolo.grpc.protocol import (
     validate_headers,
 )
 from rolo.grpc.status import StatusCode
-from rolo.serving.twisted_h2 import ClampedWindowH2Connection, RoloH2Connection
+from rolo.serving.twisted_h2 import (
+    ClampedWindowH2Connection,
+    RoloH2Connection,
+    advertise_stream_window,
+    check_window_size,
+    open_connection_window,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -112,6 +118,14 @@ class TrailersH2Connection(ClampedWindowH2Connection):
         return events
 
 
+DEFAULT_STREAM_WINDOW_SIZE = 1024 * 1024
+"""The default receive window of each stream of a connection that serves gRPC, in bytes: how much a client may send
+on a call before the handler consumed it. Like the 1 MiB of grpc-java and of Go's HTTP/2 server, instead of HTTP/2's
+default 64 KiB, which limits an upload to about 64 KiB per round trip."""
+
+DEFAULT_CONNECTION_WINDOW_SIZE = 4 * 1024 * 1024
+"""The default receive window of a connection that serves gRPC, in bytes, which all its streams share."""
+
 RESET_LIMITS_SUPPORTED = hasattr(RoloH2Connection, "_resetTokenBurst")
 """Whether twisted limits the stream resets a client sends on an HTTP/2 connection (Rapid Reset, CVE-2023-44487),
 which it does from 26.10 on. Older versions don't limit them at all, so ``GrpcH2Connection`` has no limits to
@@ -129,6 +143,8 @@ class GrpcH2Connection(RoloH2Connection):
     * acknowledges the data of gRPC calls on the connection level as it arrives, and on the stream level once the
       handler consumed it. A gRPC handler that reads slowly then holds back its own stream, but not the others on
       the connection.
+    * receives with larger flow-control windows than HTTP/2's default 64 KiB, see ``streamWindowSize`` and
+      ``connectionWindowSize``.
     * makes the limits of twisted's Rapid Reset protection (CVE-2023-44487) configurable, since gRPC clients reset a
       stream for every cancelled call or exceeded deadline. ``TwistedGateway`` passes its ``resetTokenBurst`` and
       ``resetTokenRate`` on. twisted has these limits from 26.10 on, see ``RESET_LIMITS_SUPPORTED``.
@@ -139,8 +155,15 @@ class GrpcH2Connection(RoloH2Connection):
     grpcListener: GrpcListener | None
     """The listener that handles the gRPC calls. Without one, gRPC calls are served like any other request."""
 
-    connectionWindowAckThreshold: int = 65535 // 4
-    """The number of received bytes of gRPC calls after which the connection's flow-control window is opened."""
+    streamWindowSize: int = DEFAULT_STREAM_WINDOW_SIZE
+    """The receive window of each stream in bytes, advertised as ``SETTINGS_INITIAL_WINDOW_SIZE``: how much a client
+    may send on a stream before the server consumed it. An upload gets at most about this much per round trip, and a
+    gRPC handler that doesn't read holds up to this much, for each of the up to 100 concurrent streams."""
+
+    connectionWindowSize: int = DEFAULT_CONNECTION_WINDOW_SIZE
+    """The receive window of the connection in bytes, which all its streams share: the uploads of all calls together
+    get at most about this much per round trip. The data of gRPC calls is acknowledged on the connection level as it
+    arrives, so this doesn't limit how much the server holds, ``streamWindowSize`` does."""
 
     def __init__(
         self,
@@ -149,6 +172,8 @@ class GrpcH2Connection(RoloH2Connection):
         threadpool=None,
         resetTokenBurst: int | None = None,
         resetTokenRate: float | None = None,
+        streamWindowSize: int | None = None,
+        connectionWindowSize: int | None = None,
     ):
         """
         :param reactor: the reactor, by default the global one
@@ -158,18 +183,39 @@ class GrpcH2Connection(RoloH2Connection):
             ``H2Connection._resetTokenBurst``. Ignored before twisted 26.10, see ``RESET_LIMITS_SUPPORTED``.
         :param resetTokenRate: the number of stream resets per second the client may send in the long run, see
             ``H2Connection._resetTokenRate``. Ignored before twisted 26.10.
+        :param streamWindowSize: the receive window of each stream, see ``streamWindowSize``
+        :param connectionWindowSize: the receive window of the connection, see ``connectionWindowSize``
+        :raises ValueError: if a window is smaller than HTTP/2's default 65,535 bytes, or larger than HTTP/2 allows
         """
         if resetTokenBurst is not None:
             self._resetTokenBurst = resetTokenBurst
         if resetTokenRate is not None:
             self._resetTokenRate = resetTokenRate
+        if streamWindowSize is not None:
+            check_window_size("streamWindowSize", streamWindowSize)
+            self.streamWindowSize = streamWindowSize
+        if connectionWindowSize is not None:
+            check_window_size("connectionWindowSize", connectionWindowSize)
+            self.connectionWindowSize = connectionWindowSize
         super().__init__(reactor)
         # nothing was sent yet: ``connectionMade`` initiates the connection
         self.conn = TrailersH2Connection(self.conn.config)
+        advertise_stream_window(self.conn, self.streamWindowSize)
         self.grpcListener = grpcListener
         self._threadpool = threadpool
         self._unacknowledgedConnectionBytes = 0
         self._idlePingSent = False
+
+    @property
+    def connectionWindowAckThreshold(self) -> int:
+        """The number of received bytes of gRPC calls after which the connection's flow-control window is opened: a
+        quarter of the window."""
+        return self.connectionWindowSize // 4
+
+    def connectionMade(self):
+        super().connectionMade()
+        open_connection_window(self.conn, self.connectionWindowSize)
+        self.transport.write(self.conn.data_to_send())
 
     def dataReceived(self, data):
         # anything from the client shows it's still there, see ``timeoutConnection``
