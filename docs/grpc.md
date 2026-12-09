@@ -27,6 +27,8 @@ A `Router` matches a gRPC call only against rules that list `GRPC` in their meth
 any HTTP method, but no gRPC call, so endpoints that don't know gRPC never receive one.
 Code that matches requests against the rules of a `Router` itself gets the same behavior with `Router.bind(request)`,
 instead of `url_map.bind`.
+For that, a `Router` keeps a copy of its rules for gRPC calls, which `add`, `add_rule` and `remove` keep up to date:
+change the rules only through these methods, not through `url_map` itself.
 The path of a gRPC call is the gRPC method, and the host comes from the `:authority` pseudo-header:
 
 ```python

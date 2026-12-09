@@ -138,6 +138,10 @@ class Router(t.Generic[E]):
     }
 
     url_map: Map
+    """The rules of the router. Change them only through ``add``, ``add_rule`` and ``remove``, which also keep the
+    router's copy of the rules for gRPC calls up to date (see ``bind``): after a change to the map itself, or a new map
+    assigned to it, gRPC calls would still match the old rules."""
+
     dispatcher: Dispatcher[E]
 
     def __init__(
