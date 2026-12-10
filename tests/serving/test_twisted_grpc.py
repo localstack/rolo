@@ -2,17 +2,21 @@
 see the HTTP/2 frames."""
 
 import collections
+import contextlib
 import inspect
 import json
 import socket
 import threading
 import time
+import typing as t
 
 import grpc
 import h2.config
 import h2.connection
 import h2.errors
 import h2.events
+import h2.exceptions
+import h2.settings
 import pytest
 import twisted
 from twisted.internet.address import IPv4Address
@@ -38,15 +42,15 @@ from rolo.serving.twisted_grpc import (
     TrailersH2Connection,
     _runDoneCallback,
 )
-from rolo.serving.twisted_h2 import RoloH2Connection
+from rolo.serving.twisted_h2 import BdpEstimator, RoloH2Connection
 
 GRPCIO_TIMEOUT_ROUNDING = 1.02
 """How much longer than its timeout the deadline may be that grpcio sends in the grpc-timeout header, at most: it rounds
 the timeout up, like to 501m for 0.5 seconds, and 5010m for 5 seconds."""
 
 LARGE = 2 * 1024 * 1024
-"""Larger than the flow-control windows of a stream (HTTP/2's default 64 KiB, and the 1 MiB of a stream that serves
-gRPC), and the 16 KiB frame size."""
+"""Larger than the flow-control windows of a stream (HTTP/2's default 64 KiB, and the 1 MiB the window of a gRPC call
+grows to at most by default), and the 16 KiB frame size."""
 
 requires_reset_limits = pytest.mark.skipif(
     not RESET_LIMITS_SUPPORTED, reason="twisted limits stream resets from 26.10 on"
@@ -112,7 +116,11 @@ RawResponse = collections.namedtuple(
 
 
 class RawH2Client:
-    """A minimal HTTP/2 client on top of h2, for tests that need to see or control the frames."""
+    """
+    A minimal HTTP/2 client on top of h2, for tests that need to see or control the frames. It acknowledges the data
+    it receives like h2 does, once half of a window arrived, unless ``acknowledge`` is turned off, or set to
+    ``"each"``: every DATA frame right away, like a client with large windows that keeps up.
+    """
 
     def __init__(self, port: int):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -179,7 +187,14 @@ class RawH2Client:
             raise ConnectionError("server closed the connection")
         for event in self.conn.receive_data(data):
             self.events[getattr(event, "stream_id", 0) or 0].append(event)
-            if isinstance(event, h2.events.DataReceived) and self.acknowledge:
+            if isinstance(event, h2.events.DataReceived) and self.acknowledge == "each":
+                if event.flow_controlled_length:
+                    self.conn.increment_flow_control_window(event.flow_controlled_length)
+                    with contextlib.suppress(h2.exceptions.StreamClosedError):
+                        self.conn.increment_flow_control_window(
+                            event.flow_controlled_length, event.stream_id
+                        )
+            elif isinstance(event, h2.events.DataReceived) and self.acknowledge:
                 self.conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
         self._flush()
 
@@ -245,6 +260,47 @@ def _wait_for_windows(
         connection_window_opened and not received(h2.events.WindowUpdated)
     ):
         client.read(max(0.01, end - time.monotonic()))
+
+
+def _read_until(client: RawH2Client, condition: t.Callable[[], bool], timeout: float = 5):
+    end = time.monotonic() + timeout
+    while not condition():
+        client.read(max(0.01, end - time.monotonic()))
+
+
+def _window_updates(client: RawH2Client, stream_id: int) -> list[int]:
+    """The increments of the WINDOW_UPDATE frames the client received for the stream, 0 for the connection."""
+    return [e.delta for e in client.events[stream_id] if isinstance(e, h2.events.WindowUpdated)]
+
+
+class ConnectionsGateway(TwistedGateway):
+    """A ``TwistedGateway`` that serves gRPC, and keeps the HTTP/2 connections it builds for tests that look into
+    them."""
+
+    def __init__(self, gateway: Gateway, grpc: bool = True):
+        super().__init__(gateway, grpc=grpc)
+        self.connections: list[GrpcH2Connection] = []
+
+    def buildH2Connection(self) -> GrpcH2Connection:
+        connection = super().buildH2Connection()
+        self.connections.append(connection)
+        return connection
+
+
+def _round_trip(client: RawH2Client):
+    """Waits for the ACK of a PING, once the server handled everything the client sent before."""
+    acks = sum(isinstance(e, h2.events.PingAckReceived) for e in client.events[0])
+    client.conn.ping(b"rolotest")
+    client._flush()
+    end = time.monotonic() + 5
+    while sum(isinstance(e, h2.events.PingAckReceived) for e in client.events[0]) == acks:
+        client.read(max(0.01, end - time.monotonic()))
+
+
+def set_estimate(estimator: BdpEstimator, bdp: int):
+    """Sets a connection's estimate of the bandwidth-delay product, which the windows of its streams may grow to,
+    and keeps it there."""
+    estimator.bdp = estimator.limit = bdp
 
 
 class TestStreamingModes:
@@ -592,30 +648,39 @@ class TestFlowControl:
     def test_receive_windows(
         self, serve_twisted_tcp_server, raw_client, gateway, stream_window, connection_window
     ):
-        """The server advertises the streams' window in its first SETTINGS frame, and opens the connection's window
-        with a WINDOW_UPDATE frame right after, since SETTINGS can't change it."""
+        """Every stream starts with HTTP/2's default window, whatever the windows of gRPC calls may grow to: the
+        server advertises no other in its SETTINGS frame, so the requests that aren't gRPC calls get twisted's
+        windows. It opens the connection's window with a WINDOW_UPDATE frame right after, since SETTINGS can't
+        change it."""
         site = TwistedGateway(gateway, grpc=True)
         site.streamWindowSize = stream_window
         site.connectionWindowSize = connection_window
         server = serve_twisted_tcp_server(site)
         client = raw_client(server.port)
-        expected_stream_window = stream_window or DEFAULT_STREAM_WINDOW_SIZE
         expected_connection_window = connection_window or DEFAULT_CONNECTION_WINDOW_SIZE
 
         _wait_for_windows(client, connection_window_opened=expected_connection_window > 65535)
         client._read_pending()
 
-        assert client.conn.remote_settings.initial_window_size == expected_stream_window
+        settings = [e for e in client.events[0] if isinstance(e, h2.events.RemoteSettingsChanged)]
+        initial_windows = [
+            e.changed_settings[h2.settings.SettingCodes.INITIAL_WINDOW_SIZE].new_value
+            for e in settings
+            if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in e.changed_settings
+        ]
+        assert set(initial_windows) <= {65535}
+        assert client.conn.remote_settings.initial_window_size == 65535
         assert client.conn.outbound_flow_control_window == expected_connection_window
         stream_id = client.start(b"/test.Window/Any")
-        assert client.conn.local_flow_control_window(stream_id) == expected_stream_window
+        assert client.conn.local_flow_control_window(stream_id) == 65535
 
-    def test_client_sends_a_stream_window_ahead_of_the_handler(
+    def test_handler_that_doesnt_read_holds_no_more_than_the_default_window(
         self, serve_twisted_tcp_server, raw_client, router, gateway
     ):
-        """The server holds as much of a call's data as the stream's window allows until the handler reads. h2 would
-        end the connection with a FLOW_CONTROL_ERROR if its view of the window were smaller than what the server
-        advertised."""
+        """A call's window doesn't grow while its handler doesn't read, even with the connection's estimate of the
+        bandwidth-delay product at the limit, so the server holds no more than 65,535 bytes of the call. The padding
+        of DATA frames, which the server acknowledges without the handler, doesn't grow it either. h2 would end the
+        connection with a FLOW_CONTROL_ERROR if its view of the window were smaller than the client's."""
         release = threading.Event()
         received = []
 
@@ -626,32 +691,201 @@ class TestFlowControl:
             request.call.finish()
 
         router.add(upload)
-        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        site = ConnectionsGateway(gateway)
+        server = serve_twisted_tcp_server(site)
         client = raw_client(server.port)
         _wait_for_windows(client)
+        set_estimate(site.connections[0].conn.bdpEstimator, DEFAULT_STREAM_WINDOW_SIZE)
         stream_id = client.start(b"/test.Window/Upload")
-        message = encode_message(b"x" * LARGE)
 
-        client.send(stream_id, message[:DEFAULT_STREAM_WINDOW_SIZE])
+        # a quarter of the window in padding, which the server acknowledges
+        for _ in range(64):
+            client.conn.send_data(stream_id, b"", pad_length=255)
+        client._flush()
+        _read_until(client, lambda: _window_updates(client, stream_id))
+        assert _window_updates(client, stream_id) == [64 * 256]
+
+        message = encode_message(b"x" * LARGE)
+        client.send(stream_id, message[:65535])
         client._read_pending()
 
         # the handler hasn't read: the stream's window is used up, the connection's window isn't
         assert client.conn.local_flow_control_window(stream_id) == 0
         assert client.conn.outbound_flow_control_window > 0
-        assert not [e for e in client.events[stream_id] if isinstance(e, h2.events.WindowUpdated)]
+        assert site.connections[0].streams[stream_id]._window.size == 65535
+        assert _window_updates(client, stream_id) == [64 * 256]
         assert not [e for e in client.events[0] if isinstance(e, h2.events.ConnectionTerminated)]
 
         release.set()
-        client.send(stream_id, message[DEFAULT_STREAM_WINDOW_SIZE:], end_stream=True, timeout=10)
+        client.send(stream_id, message[65535:], end_stream=True, timeout=10)
         response = client.response(stream_id, timeout=10)
         assert (b"grpc-status", b"0") in response.headers
         assert received == [b"x" * LARGE]
 
+    @pytest.mark.parametrize("estimate", [200_000, 256 * 1024], ids=["estimate", "limit"])
+    def test_window_grows_while_the_handler_keeps_up(
+        self, serve_twisted_tcp_server, raw_client, router, gateway, estimate
+    ):
+        """A handler that waits for the client lets its call's window grow, up to the connection's estimate of the
+        bandwidth-delay product, which ``streamWindowSize`` limits."""
+        sizes = []
+
+        @route("/test.Window/Upload", methods=["GRPC"])
+        def upload(request: GrpcRequest):
+            total = sum(len(message) for message in request.call)
+            sizes.append(request.grpc_stream._stream._window.size)
+            request.call.send(str(total).encode())
+            request.call.finish()
+
+        router.add(upload)
+        site = ConnectionsGateway(gateway)
+        site.streamWindowSize = 256 * 1024
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        set_estimate(site.connections[0].conn.bdpEstimator, estimate)
+        stream_id = client.start(b"/test.Window/Upload")
+
+        client.send(stream_id, encode_message(b"x" * LARGE), end_stream=True, timeout=10)
+        response = client.response(stream_id, timeout=10)
+
+        assert response.data == encode_message(str(LARGE).encode())
+        assert sizes == [estimate]
+        assert max(_window_updates(client, stream_id)) > 65535
+
+    def test_window_grows_while_a_polling_handler_keeps_up(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """A handler that polls for the client's data without waiting, and sleeps between the polls, waits for the
+        data too: its call's window grows like that of a handler that blocks until the data arrives."""
+        sizes = []
+
+        @route("/test.Window/Upload", methods=["GRPC"])
+        def upload(request: GrpcRequest):
+            total = 0
+            while True:
+                try:
+                    message = request.call.receive(timeout=0)
+                except TimeoutError:
+                    time.sleep(0.0002)
+                    continue
+                if message is None:
+                    break
+                total += len(message)
+            sizes.append(request.grpc_stream._stream._window.size)
+            request.call.send(str(total).encode())
+            request.call.finish()
+
+        router.add(upload)
+        site = ConnectionsGateway(gateway)
+        site.streamWindowSize = 256 * 1024
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        set_estimate(site.connections[0].conn.bdpEstimator, 256 * 1024)
+        stream_id = client.start(b"/test.Window/Upload")
+
+        client.send(stream_id, encode_message(b"x" * LARGE), end_stream=True, timeout=10)
+        response = client.response(stream_id, timeout=10)
+
+        assert response.data == encode_message(str(LARGE).encode())
+        assert sizes == [256 * 1024]
+
+    def test_window_grows_with_the_round_trip(
+        self, serve_twisted_tcp_server, latency_relay, router, gateway
+    ):
+        """An upload over a connection with a round trip of 20 ms grows the connection's estimate of the
+        bandwidth-delay product, and the call's window with it, up to ``streamWindowSize``."""
+        sizes = []
+
+        @route("/test.Window/Upload", methods=["GRPC"])
+        def upload(request: GrpcRequest):
+            total = sum(len(message) for message in request.call)
+            sizes.append(request.grpc_stream._stream._window.size)
+            request.call.send(str(total).encode())
+            request.call.finish()
+
+        router.add(upload)
+        site = ConnectionsGateway(gateway)
+        server = serve_twisted_tcp_server(site)
+        relay = latency_relay(server.port, rtt=0.02)
+        size = 8 * 1024 * 1024
+
+        with grpc.insecure_channel(f"127.0.0.1:{relay.port}") as channel:
+            upload_call = channel.stream_unary("/test.Window/Upload")
+            assert int(upload_call(iter([b"x" * 65536] * (size // 65536)), timeout=30)) == size
+
+        assert site.connections[0].conn.bdpEstimator.bdp == DEFAULT_STREAM_WINDOW_SIZE
+        assert sizes == [DEFAULT_STREAM_WINDOW_SIZE]
+
+    @pytest.mark.parametrize(
+        "stream_window, pings", [(None, True), (65535, False)], ids=["growing", "static"]
+    )
+    def test_pings_measure_the_round_trip(
+        self, serve_twisted_tcp_server, raw_client, router, gateway, stream_window, pings
+    ):
+        """While data arrives, the server measures the bandwidth-delay product with PINGs of its own, but not if
+        the windows can't grow."""
+
+        @route("/test.Window/Upload", methods=["GRPC"])
+        def upload(request: GrpcRequest):
+            request.call.send(str(sum(len(message) for message in request.call)).encode())
+            request.call.finish()
+
+        router.add(upload)
+        site = TwistedGateway(gateway, grpc=True)
+        site.streamWindowSize = stream_window
+        server = serve_twisted_tcp_server(site)
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        stream_id = client.start(b"/test.Window/Upload")
+
+        client.send(stream_id, encode_message(b"x" * LARGE), end_stream=True, timeout=10)
+        client.response(stream_id, timeout=10)
+
+        received = [e.ping_data for e in client.events[0] if isinstance(e, h2.events.PingReceived)]
+        assert (b"rolo-bdp" in received) is pings
+        assert set(received) <= {b"rolo-bdp"}
+
+    def test_small_unary_calls_send_no_pings(
+        self, serve_twisted_tcp_server, raw_client, router, gateway
+    ):
+        """A measurement starts only once a DATA frame of the default size arrived: a series of small calls, which
+        can't come close to the estimate, sends no PINGs. The client sends a call's data once the server dispatched
+        it, since the data that arrives along with the HEADERS frame doesn't count, see
+        ``TrailersH2Connection.receive_data``."""
+
+        @route("/test.Window/Unary", methods=["GRPC"])
+        def unary(request: GrpcRequest):
+            request.call.send(request.call.receive())
+            request.call.finish()
+
+        router.add(unary)
+        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+
+        streams = []
+        for _ in range(50):
+            stream_id = client.start(b"/test.Window/Unary")
+            _round_trip(client)
+            client.send(stream_id, encode_message(b"x" * 100), end_stream=True)
+            streams.append(stream_id)
+        end = time.monotonic() + 10
+        while not all(
+            any(isinstance(e, h2.events.StreamEnded) for e in client.events[stream_id])
+            for stream_id in streams
+        ):
+            client.read(max(0.01, end - time.monotonic()))
+
+        assert not any(isinstance(e, h2.events.PingReceived) for e in client.events[0])
+
     def test_window_updates_scale_with_the_windows(
         self, serve_twisted_tcp_server, raw_client, router, gateway
     ):
-        """The server opens a stream's window once the handler consumed half of it, and the connection's window once a
-        quarter of it arrived: an upload of 8 MiB takes a few dozen WINDOW_UPDATE frames, not hundreds."""
+        """The server opens a stream's window once the handler consumed a quarter of it, and the connection's window
+        once a quarter of it arrived: once the call's window grew, an upload of 8 MiB takes a few dozen WINDOW_UPDATE
+        frames, not hundreds."""
 
         @route("/test.Window/Upload", methods=["GRPC"])
         def upload(request: GrpcRequest):
@@ -659,9 +893,11 @@ class TestFlowControl:
             request.call.finish()
 
         router.add(upload)
-        server = serve_twisted_tcp_server(TwistedGateway(gateway, grpc=True))
+        site = ConnectionsGateway(gateway)
+        server = serve_twisted_tcp_server(site)
         client = raw_client(server.port)
         _wait_for_windows(client)
+        set_estimate(site.connections[0].conn.bdpEstimator, DEFAULT_STREAM_WINDOW_SIZE)
         stream_id = client.start(b"/test.Window/Upload")
         size = 8 * 1024 * 1024
         body = encode_message(b"x" * LARGE) * (size // LARGE)
@@ -676,14 +912,16 @@ class TestFlowControl:
 
         # one WINDOW_UPDATE per 1 MiB of the connection's 4 MiB window, after the one that opened it
         assert updates(0) <= 1 + len(body) // (DEFAULT_CONNECTION_WINDOW_SIZE // 4)
-        # one per 512 KiB of the stream's 1 MiB window at most, fewer if the handler consumes more at once
-        assert updates(stream_id) <= len(body) // (DEFAULT_STREAM_WINDOW_SIZE // 2)
+        # one per 256 KiB of the stream's 1 MiB window at most, fewer if the handler consumes more at once, after the
+        # ones while the window grew from 64 KiB, by a quarter each time
+        assert updates(stream_id) <= len(body) // (DEFAULT_STREAM_WINDOW_SIZE // 4) + 16
 
     def test_http_upload_on_grpc_connection(
         self, serve_twisted_tcp_server, raw_client, router, gateway
     ):
-        """Other requests on a connection that serves gRPC get the same windows, which twisted opens as it reads
-        the body, also beyond the connection's window."""
+        """Other requests on a connection that serves gRPC get twisted's windows for their streams, which twisted opens
+        as it reads the body, also beyond the connection's window. Their windows don't grow, so the server doesn't
+        measure the bandwidth-delay product with their data, and sends no PINGs."""
 
         @route("/upload", methods=["POST"])
         def upload(request: Request):
@@ -702,6 +940,7 @@ class TestFlowControl:
         response = client.response(stream_id, timeout=10)
 
         assert json.loads(response.data) == {"length": size}
+        assert not any(isinstance(e, h2.events.PingReceived) for e in client.events[0])
 
     @pytest.mark.parametrize("size", [65534, 2**31])
     def test_window_size_out_of_range(self, gateway, size):

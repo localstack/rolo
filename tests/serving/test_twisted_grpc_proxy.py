@@ -33,9 +33,17 @@ from rolo.serving.twisted_grpc_proxy import (
     _UpstreamConnection,
     _UpstreamPool,
 )
-from rolo.testing.pytest import get_random_tcp_port
+from rolo.testing.pytest import get_random_tcp_port, poll_condition
 
-from .test_twisted_grpc import GRPCIO_TIMEOUT_ROUNDING, RawH2Client, _wait_for_windows
+from .test_twisted_grpc import (
+    GRPCIO_TIMEOUT_ROUNDING,
+    LARGE,
+    ConnectionsGateway,
+    RawH2Client,
+    _wait_for_windows,
+    _window_updates,
+    set_estimate,
+)
 
 UNLIMITED = [
     ("grpc.max_receive_message_length", -1),
@@ -127,7 +135,13 @@ def serve_proxy(serve_twisted_tcp_server):
     """Serves a gateway that forwards all gRPC calls to the given upstream, and returns the server and the proxy."""
     proxies = []
 
-    def _serve(upstream: str, on_done=None, timeout: float = None, **proxy_options):
+    def _serve(
+        upstream: str,
+        on_done=None,
+        timeout: float = None,
+        site_class: type[TwistedGateway] = TwistedGateway,
+        **proxy_options,
+    ):
         proxy = GrpcStreamProxy(upstream, connect_timeout=2, **proxy_options)
         proxies.append(proxy)
         router = Router(handler_dispatcher())
@@ -143,10 +157,12 @@ def serve_proxy(serve_twisted_tcp_server):
             return "http"
 
         router.add([forward, http])
-        site = TwistedGateway(Gateway(request_handlers=[RouterHandler(router)]), grpc=True)
+        site = site_class(Gateway(request_handlers=[RouterHandler(router)]), grpc=True)
         if timeout is not None:
             site.timeOut = timeout
-        return serve_twisted_tcp_server(site), proxy
+        server = serve_twisted_tcp_server(site)
+        server.site = site
+        return server, proxy
 
     yield _serve
 
@@ -1081,24 +1097,30 @@ class TestRefusedCalls:
         assert upstream.connections == 1
 
 
+def _open_client_windows(client: RawH2Client, size: int):
+    """Has a raw client receive with stream windows of ``size`` bytes, and a connection window twice as large."""
+    client.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: size})
+    client.conn.increment_flow_control_window(2 * size)
+    client._flush()
+    end = time.monotonic() + 5
+    while not any(isinstance(e, h2.events.SettingsAcknowledged) for e in client.events[0]):
+        client.read(max(0.01, end - time.monotonic()))
+
+
 class TestUpstreamWindows:
     @pytest.mark.parametrize(
-        "options, stream_window, connection_window",
+        "options, connection_window",
         [
-            ({}, DEFAULT_STREAM_WINDOW_SIZE, DEFAULT_CONNECTION_WINDOW_SIZE),
-            (
-                {"stream_window_size": 256 * 1024, "connection_window_size": 65535},
-                256 * 1024,
-                65535,
-            ),
+            ({}, DEFAULT_CONNECTION_WINDOW_SIZE),
+            ({"stream_window_size": 256 * 1024, "connection_window_size": 65535}, 65535),
         ],
         ids=["defaults", "configured"],
     )
     def test_receive_windows(
-        self, scripted_upstream, serve_proxy, raw_client, options, stream_window, connection_window
+        self, scripted_upstream, serve_proxy, raw_client, options, connection_window
     ):
-        """The connections to the upstream receive with the same windows as the connections that serve gRPC: the
-        streams' window in the first SETTINGS frame, and the connection's window in a WINDOW_UPDATE frame."""
+        """The connections to the upstream receive like the connections that serve gRPC: every stream starts with
+        HTTP/2's default window, and the connection's window is opened with a WINDOW_UPDATE frame."""
 
         def on_event(upstream, conn, sock, event):
             if isinstance(event, h2.events.RequestReceived):
@@ -1117,13 +1139,162 @@ class TestUpstreamWindows:
         initial_window = settings[0].changed_settings.get(
             h2.settings.SettingCodes.INITIAL_WINDOW_SIZE
         )
-        assert (initial_window.new_value if initial_window else 65535) == stream_window
+        assert (initial_window.new_value if initial_window else 65535) == 65535
         updates = [
             e.delta
             for e in upstream.events
             if isinstance(e, h2.events.WindowUpdated) and e.stream_id == 0
         ]
         assert 65535 + sum(updates) == connection_window
+
+    @staticmethod
+    def _responding_upstream(scripted_upstream, proxy: list, size: int):
+        """An upstream that responds to a call with ``size`` bytes, as fast as the proxy's window allows, with the
+        estimate of the bandwidth-delay product of the proxy's connection to it at the limit. It records how much
+        it sent, and the sizes of the call's window in the proxy whenever the proxy opened it."""
+        state = {"stream": None, "sent": 0, "ended": False, "windows": []}
+
+        def send(conn):
+            stream_id = state["stream"]
+            if stream_id is None or state["ended"]:
+                return
+            call = proxy[0]._pool.connections[0].calls.get(stream_id)
+            if call is not None:
+                state["windows"].append(call._window.size)
+            while state["sent"] < size:
+                window = min(
+                    conn.local_flow_control_window(stream_id), conn.max_outbound_frame_size
+                )
+                if window <= 0:
+                    return
+                chunk = min(window, size - state["sent"])
+                conn.send_data(stream_id, b"x" * chunk)
+                state["sent"] += chunk
+            conn.send_headers(stream_id, [(b"grpc-status", b"0")], end_stream=True)
+            state["ended"] = True
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived):
+                set_estimate(proxy[0]._pool.connections[0].bdpEstimator, DEFAULT_STREAM_WINDOW_SIZE)
+                state["stream"] = event.stream_id
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                send(conn)
+            elif isinstance(event, h2.events.WindowUpdated):
+                send(conn)
+
+        return scripted_upstream(on_event), state
+
+    @pytest.mark.parametrize(
+        "client_window", [65535, DEFAULT_STREAM_WINDOW_SIZE], ids=["default", "large"]
+    )
+    def test_response_window_of_a_client_that_doesnt_read(
+        self, scripted_upstream, serve_proxy, raw_client, client_window
+    ):
+        """The window of a call's response grows only by what the client acknowledged, even with the estimate of the
+        connection to the upstream at the limit: a client that doesn't read gets no more than its own window, and the
+        proxy holds no more than HTTP/2's default window of the response, also when the client's window is large."""
+        proxy = []
+        upstream, state = self._responding_upstream(scripted_upstream, proxy, 4 * LARGE)
+        server, forwarder = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        proxy.append(forwarder)
+        client = raw_client(server.port)
+        client.acknowledge = False
+        if client_window > 65535:
+            _open_client_windows(client, client_window)
+
+        client.start(b"/test.Scripted/Download", end_stream=True)
+        assert poll_condition(lambda: state["sent"] > 0, timeout=5)
+        # wait until the upstream is held back
+        sent = -1
+        while sent != state["sent"]:
+            sent = state["sent"]
+            time.sleep(0.5)
+
+        assert client_window < state["sent"] <= client_window + 65535
+        call = forwarder._pool.connections[0].calls[1]
+        assert call._window.size == 65535
+
+    def test_response_window_grows_while_the_client_keeps_up(
+        self, scripted_upstream, serve_proxy, raw_client
+    ):
+        """The window of a call's response grows while the client takes the data as soon as it arrives, by what the
+        client acknowledged, up to the estimate of the bandwidth-delay product of the connection to the upstream. The
+        client receives with windows large enough for the whole response, so they don't hold the proxy back, and
+        acknowledges every DATA frame once it read it, which is slower than the proxy forwards the data: the window
+        grows as fast as the client reads, not as fast as the client's window takes the data."""
+        proxy = []
+        upstream, state = self._responding_upstream(scripted_upstream, proxy, LARGE)
+        server, forwarder = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        proxy.append(forwarder)
+        client = raw_client(server.port)
+        _open_client_windows(client, 2 * LARGE)
+        client.acknowledge = "each"
+
+        stream_id = client.start(b"/test.Scripted/Download", end_stream=True)
+        response = client.response(stream_id, timeout=10)
+
+        assert len(response.data) == LARGE
+        assert response.trailers == [(b"grpc-status", b"0")]
+        assert 4 * 65535 < max(state["windows"]) <= DEFAULT_STREAM_WINDOW_SIZE
+
+    @pytest.mark.parametrize(
+        "upstream_reads, upstream_window",
+        [(False, 65535), (False, DEFAULT_STREAM_WINDOW_SIZE), (True, 65535)],
+        ids=["stalled", "stalled-large-window", "reading"],
+    )
+    def test_request_window_grows_only_while_the_upstream_keeps_up(
+        self, scripted_upstream, serve_proxy, raw_client, upstream_reads, upstream_window
+    ):
+        """The window of a call's request grows while the upstream takes the data as soon as it arrives, by what the
+        upstream acknowledged, up to the estimate of the bandwidth-delay product of the client's connection. An
+        upstream that doesn't read gets no more than its own window, so the client can send no more than that and
+        HTTP/2's default window, also when the upstream's window is large."""
+
+        def on_event(upstream, conn, sock, event):
+            if isinstance(event, h2.events.RequestReceived) and upstream_window > 65535:
+                conn.increment_flow_control_window(4 * upstream_window)
+            elif isinstance(event, h2.events.StreamEnded):
+                conn.send_headers(event.stream_id, GRPC_RESPONSE_HEADERS)
+                conn.send_headers(event.stream_id, [(b"grpc-status", b"0")], end_stream=True)
+
+        upstream = scripted_upstream(
+            on_event, settings={h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: upstream_window}
+        )
+        upstream.acknowledge = upstream_reads
+        server, _ = serve_proxy(f"http://127.0.0.1:{upstream.port}", site_class=ConnectionsGateway)
+        client = raw_client(server.port)
+        _wait_for_windows(client)
+        set_estimate(server.site.connections[0].conn.bdpEstimator, DEFAULT_STREAM_WINDOW_SIZE)
+        stream_id = client.start(b"/test.Scripted/Upload")
+        body = encode_message(b"x" * 4 * LARGE)
+
+        if upstream_reads:
+            client.send(stream_id, body, end_stream=True, timeout=10)
+            assert client.response(stream_id, timeout=10).trailers == [(b"grpc-status", b"0")]
+            assert max(_window_updates(client, stream_id)) > 65535
+            return
+
+        # send until the window stays closed
+        sent = 0
+        while True:
+            window = min(
+                client.conn.local_flow_control_window(stream_id),
+                client.conn.max_outbound_frame_size,
+            )
+            if window > 0:
+                client.conn.send_data(stream_id, body[sent : sent + window])
+                client._flush()
+                sent += window
+                continue
+            client._read_pending()
+            if client.conn.local_flow_control_window(stream_id) <= 0:
+                time.sleep(0.5)
+                client._read_pending()
+                if client.conn.local_flow_control_window(stream_id) <= 0:
+                    break
+
+        assert upstream_window < sent <= upstream_window + 65535
+        assert server.site.connections[0].streams[stream_id]._window.size == 65535
 
     def test_connection_window_ack_threshold(self):
         """Like a connection that serves gRPC, the proxy opens the connection's window once a quarter of it arrived."""

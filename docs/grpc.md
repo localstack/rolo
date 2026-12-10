@@ -168,27 +168,67 @@ HTTP/2 flow control limits how much a client may send before the server acknowle
 stream and one for the connection, which all its streams share.
 HTTP/2's default window is 64 KiB, and an upload gets at most one window per round trip: 64 KiB windows limit an
 upload to about 6 MiB/s for a client 10 ms away.
-Connections that serve gRPC therefore receive with a window of 1 MiB for each stream and 4 MiB for the connection,
-like grpc-java and Go's HTTP/2 server.
 The data of a call is acknowledged on the stream once the handler consumed it, and on the connection as it arrives,
 so a handler that reads slowly holds back its own call, but not the others on the connection.
+The stream's window therefore bounds how much the server holds for a handler that doesn't read, and a connection
+carries up to 100 concurrent calls.
 
-The stream's window also bounds how much the server holds for a handler that doesn't read: up to one window for each
-call, and a connection carries up to 100 concurrent calls.
-`TwistedGateway` lets you change the windows, between 65,535 bytes (HTTP/2's default) and 2,147,483,647 bytes:
+So, like in grpc-go, the window of each call starts at HTTP/2's default 64 KiB, and grows only as far as the call
+needs it:
+
+* While the data of calls arrives, the server estimates the connection's bandwidth-delay product: it sends a PING,
+  and counts the bytes that arrive until the PING's ACK. When they come close to the estimate, the client sent as
+  much as the windows allowed, and the estimate grows to twice as much. The windows may grow up to that estimate, and
+  the estimate up to `streamWindowSize`, 1 MiB by default. Once it got there, the server sends no more PINGs.
+  Unlike grpc-go, the estimate doesn't also need to show more bandwidth to grow: on the same host, where the server's
+  reactor thread limits the bandwidth, it stopped at a random fraction of `streamWindowSize`, and uploads were up to
+  a quarter slower.
+  A client that sends less, like with small calls now and then, doesn't grow the estimate, and gets few PINGs: the
+  server sends one only once a full DATA frame of 16 KiB, or as much in smaller ones, arrived since the last.
+* A call's window grows only while its handler keeps up with the client: when the handler had to wait for data, the
+  window grows by as much as the handler read meanwhile, so it doubles with every window the handler reads. A
+  handler that is slower than the client keeps the default window.
+
+A handler that doesn't read holds no more than 64 KiB of its call.
+HTTP/2 can't shrink a window again, so a handler that read and then stops holds no more than 64 KiB and what it read,
+up to `streamWindowSize`.
+Since every call starts at 64 KiB, a short upload from a client far away is slower than with static windows of
+`streamWindowSize`, while its window grows over the first round trips.
+With grpcio as client 50 ms away, an upload of 1 MiB took 0.26 s instead of 0.11 s with static windows of 1 MiB;
+from about 8 to 16 MiB on, uploads were faster than with the static windows.
+The server keeps advertising the default window in its SETTINGS frame, so the other requests on a connection that
+serves gRPC get Twisted's windows.
+The connection's window is opened to 4 MiB right after the connection is made: it doesn't bound how much the server
+holds, since the data of calls is acknowledged on the connection as it arrives.
+
+`TwistedGateway` lets you change both, between 65,535 bytes (HTTP/2's default) and 2,147,483,647 bytes:
 
 ```python
 site = TwistedGateway(gateway, grpc=True)
-site.streamWindowSize = 64 * 1024
-site.connectionWindowSize = 1024 * 1024
+site.streamWindowSize = 16 * 1024 * 1024
+site.connectionWindowSize = 64 * 1024 * 1024
 ```
 
-Smaller windows hold less data for slow handlers, and make uploads slower.
-Envoy, for example, recommends the windows above for proxies that face untrusted clients.
-The other requests on a connection that serves gRPC get the same windows, while a gateway without gRPC keeps
-Twisted's 64 KiB.
-`GrpcStreamProxy` receives the upstream's responses with the same windows, which its `stream_window_size` and
-`connection_window_size` arguments change.
+A larger `streamWindowSize` makes uploads from clients far away faster, and lets a handler that stopped reading hold
+more of its call.
+With `streamWindowSize = 65535`, the windows don't grow, and the server sends no PINGs for them.
+
+`GrpcStreamProxy` receives the upstream's responses the same way: the window of a call's response grows while the
+client keeps up with the response, as far as the connection to the upstream needs, up to the proxy's
+`stream_window_size`, and its `connection_window_size` sets the window of each connection to the upstream.
+The proxy passes the response on to the client as far as the client's own window allows, which doesn't show that the
+client read any of it, so the window grows only by what the client acknowledged with WINDOW_UPDATE frames: a call
+whose client doesn't read holds no more than 64 KiB of the response in the proxy, however large the client's window.
+Likewise, the window of a call the proxy forwards grows only while the upstream keeps up with the request, by what the
+upstream acknowledged.
+
+Until a peer acknowledges data, the proxy can't tell whether it reads, so a peer that acknowledges in large steps gets
+a window of 64 KiB until its first step.
+grpcio acknowledges often enough: through a proxy whose upstream is 1 ms away, downloads of 256 MiB were as fast as
+with static windows of 1 MiB, and those of 64 MiB about 15% slower.
+A peer with a large window that acknowledges only once it read half of it, as h2 does, is slower to start: with the
+upstream 50 ms away, a download of 32 MiB took 4.4 s instead of 3.4 s for a client with a window of 4 MiB, and 17 s
+for one with 32 MiB.
 
 ## Threads
 
