@@ -75,7 +75,7 @@ hypercorn myapp:app
 Twisted
 -------
 
-Rolo can be served through [Twisted](https://twisted.org/), which supports both WSGI and Websockets.
+Rolo can be served through [Twisted](https://twisted.org/), which supports WSGI, Websockets, and native gRPC (see [gRPC](grpc.md)).
 You will need twisted, and wsproto installed `pip install twisted wsproto`.
 
 ```python

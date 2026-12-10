@@ -4,7 +4,7 @@ import typing as t
 from typing import overload
 
 from werkzeug import Request, Response
-from werkzeug.routing import BaseConverter, Map, Rule, RuleFactory
+from werkzeug.routing import BaseConverter, Map, MapAdapter, Rule, RuleFactory
 
 from rolo.request import get_raw_path
 
@@ -15,6 +15,10 @@ if t.TYPE_CHECKING:
     from _typeshed.wsgi import WSGIApplication
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
+
+OPT_IN_METHODS = frozenset({"GRPC"})
+"""Request methods that only match rules that list them in their methods. A rule without methods matches any
+method, but an endpoint that doesn't know gRPC must never receive a gRPC call (``GRPC``)."""
 
 E = t.TypeVar("E")
 RequestArguments = t.Mapping[str, t.Any]
@@ -93,6 +97,20 @@ def _clone_map_without_rules(old: Map) -> Map:
     )
 
 
+def _lists_method(rule: Rule, method: str) -> bool:
+    """Whether the rule lists the method in its methods. A rule without methods lists none."""
+    return rule.methods is not None and method in rule.methods
+
+
+def _build_opt_in_map(url_map: Map, method: str) -> Map:
+    """Creates a copy of the URL map with fresh unbound copies of only the rules that list the given method."""
+    opt_in_map = _clone_map_without_rules(url_map)
+    for rule in url_map.iter_rules():
+        if _lists_method(rule, method):
+            opt_in_map.add(rule.empty())
+    return opt_in_map
+
+
 def _clone_map_with_rules(old: Map) -> Map:
     """
     Creates a new copy of the existing map, with fresh unbound copies of all its containing rules.
@@ -120,6 +138,10 @@ class Router(t.Generic[E]):
     }
 
     url_map: Map
+    """The rules of the router. Change them only through ``add``, ``add_rule`` and ``remove``, which also keep the
+    router's copy of the rules for gRPC calls up to date (see ``bind``): after a change to the map itself, or a new map
+    assigned to it, gRPC calls would still match the old rules."""
+
     dispatcher: Dispatcher[E]
 
     def __init__(
@@ -163,6 +185,11 @@ class Router(t.Generic[E]):
         )
         self.dispatcher = dispatcher or call_endpoint
         self._mutex = threading.RLock()
+        self._opt_in_maps: dict[str, Map] = {
+            method: _build_opt_in_map(self.url_map, method) for method in OPT_IN_METHODS
+        }
+        """The copies of the URL map with only the rules that list a method of ``OPT_IN_METHODS``, by method. They're
+        kept up to date by ``add``, ``add_rule`` and ``remove``, so the URL map must not be changed any other way."""
 
     @overload
     def add(
@@ -289,6 +316,7 @@ class Router(t.Generic[E]):
                 new.add(rule)
 
             self.url_map = new
+            self._update_opt_in_maps(new, rules)
 
             return rules
 
@@ -305,6 +333,8 @@ class Router(t.Generic[E]):
             new = _clone_map_with_rules(self.url_map)
             new.add(rule)
             self.url_map = new
+            # the factory's rules aren't known here
+            self._update_opt_in_maps(new, None)
 
     def remove(self, rules: t.Union[Rule, t.Iterable[Rule]]):
         """
@@ -353,6 +383,7 @@ class Router(t.Generic[E]):
 
                 new.add(old_rule.empty())
             self.url_map = new
+            self._update_opt_in_maps(new, rules)
 
     def dispatch(self, request: Request) -> Response:
         """
@@ -363,7 +394,7 @@ class Router(t.Generic[E]):
         :param request: the HTTP request
         :return: the HTTP response
         """
-        matcher = self.url_map.bind(server_name=request.host)
+        matcher = self.bind(request)
         # Match on the _raw_ path to ensure that converters (like "path") can extract the raw path.
         # f.e. router.add(/<path:path>, ProxyHandler(...))
         # If we would use the - already url-decoded - request.path here, a handler would not be able to access
@@ -372,6 +403,35 @@ class Router(t.Generic[E]):
         handler, args = matcher.match(get_raw_path(request), method=request.method)
         args.pop("__host__", None)
         return self.dispatcher(request, handler, args)
+
+    def bind(self, request: Request) -> MapAdapter:
+        """
+        Binds the URL map to the host of the request, to match the request against the rules of the router. Requests
+        with a method of ``OPT_IN_METHODS``, like gRPC calls, are matched only against the rules that list the method:
+        a rule without methods matches any HTTP method, but no gRPC call. Use this instead of ``url_map.bind`` to match
+        requests outside ``dispatch``.
+
+        :param request: the request to match
+        :return: a ``MapAdapter`` to match the request with
+        """
+        if request.method in OPT_IN_METHODS:
+            url_map = self._opt_in_maps[request.method]
+        else:
+            url_map = self.url_map
+        return url_map.bind(server_name=request.host)
+
+    def _update_opt_in_maps(self, new: Map, changed: t.Optional[list[Rule]]):
+        """
+        Updates the copies of the URL map for ``OPT_IN_METHODS`` after rules were added or removed. A copy is built
+        again only if one of the changed rules lists its method, otherwise the current copy is still correct. Called
+        with the mutex held, after the URL map was replaced.
+
+        :param new: the URL map after the change
+        :param changed: the rules that were added or removed, or ``None`` if they're not known
+        """
+        for method in OPT_IN_METHODS:
+            if changed is None or any(_lists_method(rule, method) for rule in changed):
+                self._opt_in_maps[method] = _build_opt_in_map(new, method)
 
     def route(
         self,
