@@ -29,6 +29,7 @@ import h2.events
 import h2.exceptions
 import h2.settings
 import priority
+from twisted._threads import AlreadyQuit
 from twisted.internet.defer import Deferred
 from twisted.python import threadable
 from twisted.python.failure import Failure
@@ -513,7 +514,11 @@ class GrpcStream:
         self._consumer: t.Callable[[t.Any], None] | None = None
 
     def dispatch(self, listener: GrpcListener, threadpool):
-        """Arms the deadline timer, and calls the listener in the threadpool."""
+        """
+        Arms the deadline timer, and calls the listener in the threadpool. If the threadpool may have dropped the
+        listener because it's being stopped (see ``_callInThread``), the call ends with an ``UNAVAILABLE`` status,
+        unless a worker thread started the listener first.
+        """
         self._threadpool = threadpool
         for name, value in self.headers:
             if name == b"grpc-timeout":
@@ -526,7 +531,18 @@ class GrpcStream:
                 self._deadlineCall = self._reactor.callLater(timeout, self._deadlineExpired)
                 break
 
-        threadpool.callInThread(listener, self._buildEnvironment())
+        environment = self._buildEnvironment()
+        once = _Once()
+
+        def run():
+            if once.claim():
+                listener(environment)
+
+        if _callInThread(threadpool, run) and once.claim():
+            # the handler never runs, so a client may retry the call on another server. the call ends on the next
+            # reactor turn: twisted still handles the other events of the data that came with the headers, and would
+            # fail to find the stream if it closed now
+            self._reactor.callLater(0, self.shutDown)
 
     def _buildEnvironment(self) -> GrpcEnvironment:
         pseudoHeaders = {}
@@ -853,33 +869,55 @@ class GrpcStream:
 
 def _runDoneCallback(threadpool, fn: t.Callable[[], None], name: str):
     """
-    Runs a done callback in a worker thread of the threadpool. twisted's ``ThreadPool.stop`` marks the pool as joined
-    before it waits for its threads, and from then on drops the work handed to it, while the reactor still ends calls:
-    then the callback runs in a thread of its own. The pool still does the work it accepted before, so if it was marked
-    as joined while the callback was handed to it, whichever of the two threads gets to the callback first runs it.
+    Runs a done callback in a worker thread of the threadpool, or in a thread of its own if the threadpool may have
+    dropped it (see ``_callInThread``), since the reactor still ends calls while the threadpool is being stopped. If
+    both threads get the callback, the first of them runs it.
 
     :param threadpool: the threadpool the call's handler ran in
     :param fn: the callback
     :param name: the name of the thread of its own, if the callback needs one
     """
-    once = _Once(fn)
-    threadpool.callInThread(once)
-    if getattr(threadpool, "joined", False):
-        threading.Thread(target=once, name=name).start()
+    once = _Once()
+
+    def run():
+        if once.claim():
+            _callSafely(fn)
+
+    if _callInThread(threadpool, run):
+        threading.Thread(target=run, name=name).start()
+
+
+def _callInThread(threadpool, fn: t.Callable[[], None]) -> bool:
+    """
+    Hands the function to the threadpool, and returns whether the threadpool may have dropped it. twisted's
+    ``ThreadPool.stop`` marks the pool as joined before it waits for its threads, and from then on drops the work
+    handed to it. It can also mark the pool as joined, and quit its workers, after ``callInThread`` checked it and
+    before it handed them the work: then ``callInThread`` raises ``AlreadyQuit``. The pool still does the work it
+    accepted before, so the function may run even if this returns ``True``.
+
+    :param threadpool: the threadpool
+    :param fn: the function to call in a worker thread
+    :return: whether the threadpool was marked as joined, so it may have dropped the function
+    """
+    try:
+        threadpool.callInThread(fn)
+    except AlreadyQuit:
+        return True
+    return getattr(threadpool, "joined", False)
 
 
 class _Once:
-    """Calls a done callback once, from the first thread that calls this."""
+    """Lets only the first of the threads that claim it go on, for work that more than one thread may get."""
 
-    def __init__(self, fn: t.Callable[[], None]):
-        self._fn: t.Callable[[], None] | None = fn
+    def __init__(self):
+        self._claimed = False
         self._lock = threading.Lock()
 
-    def __call__(self):
+    def claim(self) -> bool:
+        """Returns whether this is the first claim."""
         with self._lock:
-            fn, self._fn = self._fn, None
-        if fn is not None:
-            _callSafely(fn)
+            claimed, self._claimed = self._claimed, True
+        return not claimed
 
 
 def _callSafely(fn: t.Callable[[], None]):

@@ -1455,6 +1455,44 @@ class TestDoneCallbacks:
 
         assert len(calls) == 1
 
+    def test_threadpool_stopped_after_the_joined_check(self):
+        """twisted's ``ThreadPool`` stopped between ``callInThread``'s check of ``joined`` and the handing over of the
+        callback, which raises ``AlreadyQuit``: the callback runs in a thread of its own."""
+        threadpool = _ThreadPoolStoppedAfterTheJoinedCheck(0, 2)
+        threadpool.start()
+        threadpool.stopOnCheck = True
+        called = threading.Event()
+        names = []
+
+        def callback():
+            names.append(threading.current_thread().name)
+            called.set()
+
+        _runDoneCallback(threadpool, callback, "own-thread")
+
+        assert called.wait(5)
+        assert names == ["own-thread"]
+
+
+class _ThreadPoolStoppedAfterTheJoinedCheck(ThreadPool):
+    """twisted's ``ThreadPool``, stopped right after a check of ``joined`` found it wasn't joined, once ``stopOnCheck``
+    is set: like a ``stop`` in another thread right after ``callInThread`` checked it."""
+
+    _joined = False
+    stopOnCheck = False
+
+    @property
+    def joined(self) -> bool:
+        joined = self._joined
+        if self.stopOnCheck and not joined:
+            self.stopOnCheck = False
+            self.stop()
+        return joined
+
+    @joined.setter
+    def joined(self, value: bool):
+        self._joined = value
+
 
 class TestShutdown:
     """A server that stops the threadpool before the reactor waits for the handlers' threads, which mustn't wait for
@@ -1565,6 +1603,62 @@ class TestShutdown:
             stopper.join(5)
             assert not stopper.is_alive()
             _wait(callback_called)
+
+    @staticmethod
+    def _call_rejected(serve_twisted_tcp_server, router, gateway, threadpool) -> threading.Event:
+        """Makes a unary call that the threadpool gets while it's being stopped, which must end with an
+        ``UNAVAILABLE`` status, and returns the event the handler sets if it runs."""
+        handled = threading.Event()
+
+        @route("/test.Shutdown/Unary", methods=["GRPC"])
+        def unary(request: GrpcRequest):
+            handled.set()
+            request.call.finish()
+
+        router.add(unary)
+        server = serve_twisted_tcp_server(_OwnThreadPoolGateway(gateway, threadpool))
+
+        with grpc.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            with pytest.raises(grpc.RpcError) as e:
+                channel.unary_unary("/test.Shutdown/Unary")(b"hello", timeout=5)
+
+        assert e.value.code() == grpc.StatusCode.UNAVAILABLE
+        assert e.value.details() == "Server shutting down"
+        return handled
+
+    def test_calls_arriving_once_stopped_end(
+        self, serve_twisted_tcp_server, router, gateway, own_threadpool
+    ):
+        """A threadpool marked as joined drops the handler of a call that arrives: the call doesn't wait for it."""
+        assert _stop_threadpool(own_threadpool, timeout=5), "the threadpool didn't stop"
+
+        handled = self._call_rejected(serve_twisted_tcp_server, router, gateway, own_threadpool)
+
+        assert not handled.is_set()
+
+    def test_calls_arriving_while_stopping_end(self, serve_twisted_tcp_server, router, gateway):
+        """twisted's ``ThreadPool`` stopped between ``callInThread``'s check of ``joined`` and the handing over of the
+        handler, which raises ``AlreadyQuit`` in the reactor thread."""
+        threadpool = _ThreadPoolStoppedAfterTheJoinedCheck(minthreads=1, maxthreads=4)
+        threadpool.start()
+        threadpool.stopOnCheck = True
+        try:
+            handled = self._call_rejected(serve_twisted_tcp_server, router, gateway, threadpool)
+        finally:
+            if not threadpool.joined:
+                _stop_threadpool(threadpool, timeout=5)
+
+        assert not handled.is_set()
+
+    def test_calls_accepted_while_stopping_end(self, serve_twisted_tcp_server, router, gateway):
+        """A threadpool marked as joined right after it accepted the handler of a call still runs it, unless the call
+        ended first: then the handler doesn't start."""
+        threadpool = _StoppingThreadPool(joinOnAccept=True)
+
+        handled = self._call_rejected(serve_twisted_tcp_server, router, gateway, threadpool)
+        threadpool.runAccepted()
+
+        assert not handled.is_set()
 
 
 class TestMixedConnection:
