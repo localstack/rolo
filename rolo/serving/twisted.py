@@ -767,11 +767,13 @@ class TwistedGateway(Site):
     default."""
 
     streamWindowSize: int | None = None
-    """The receive window of each stream on an HTTP/2 connection that serves gRPC, in bytes: how much a client may
-    send on a call before the handler consumed it. Larger windows make uploads faster, since an upload gets at most
-    about one window per round trip, but a handler that doesn't read holds up to one window, for each of the up to
-    100 concurrent calls of a connection. Between 65,535 (HTTP/2's default) and 2,147,483,647. ``None`` keeps the
-    default of 1 MiB, see ``rolo.serving.twisted_grpc.GrpcH2Connection.streamWindowSize``."""
+    """The size the receive window of each gRPC call on an HTTP/2 connection that serves gRPC may grow to, in bytes:
+    how much a client may send on a call before the handler consumed it. A call's window starts at HTTP/2's default
+    65,535 bytes, and grows only while its handler keeps up, as far as the round trip needs. Larger windows make
+    uploads faster, since an upload gets at most about one window per round trip, but a handler that read and then
+    stops holds up to the window its call grew to, for each of the up to 100 concurrent calls of a connection.
+    Between 65,535 (no growth) and 2,147,483,647. ``None`` keeps the default of 1 MiB, see
+    ``rolo.serving.twisted_grpc.GrpcH2Connection.streamWindowSize``."""
 
     connectionWindowSize: int | None = None
     """The receive window of an HTTP/2 connection that serves gRPC, in bytes, which all calls on the connection share:

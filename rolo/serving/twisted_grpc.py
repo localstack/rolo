@@ -46,9 +46,11 @@ from rolo.grpc.protocol import (
 )
 from rolo.grpc.status import StatusCode
 from rolo.serving.twisted_h2 import (
+    BdpEstimator,
     ClampedWindowH2Connection,
+    ForwardedData,
     RoloH2Connection,
-    advertise_stream_window,
+    StreamReceiveWindow,
     check_window_size,
     open_connection_window,
 )
@@ -73,12 +75,15 @@ class TrailersH2Connection(ClampedWindowH2Connection):
     windowSettingsChanged: bool
     """Set when the client changed its initial window size, which changes the send windows of all streams without a
     WINDOW_UPDATE frame."""
+    bdpEstimator: BdpEstimator | None
+    """Estimates the bandwidth-delay product from the received data, if set."""
 
     def __init__(self, config: h2.config.H2Configuration):
         super().__init__(config=config)
         self.pendingTrailers = {}
         self.grpcStreams = set()
         self.windowSettingsChanged = False
+        self.bdpEstimator = None
 
     def end_stream(self, stream_id: int) -> None:
         # twisted's sending loop calls this without error handling, and stops for good on an error, which would
@@ -110,6 +115,12 @@ class TrailersH2Connection(ClampedWindowH2Connection):
 
     def receive_data(self, data):
         events = super().receive_data(data)
+        if self.bdpEstimator is not None:
+            # only the data of gRPC calls counts, since the windows of other requests don't grow. that of a call whose
+            # HEADERS frame came along doesn't either, since twisted dispatches the call only after this: a small
+            # unary call sends no PING. twisted writes the PING it may send with the rest, at the end of
+            # ``H2Connection.dataReceived``
+            self.bdpEstimator.eventsReceived(events, self.grpcStreams)
         for event in events:
             if (
                 isinstance(event, h2.events.RemoteSettingsChanged)
@@ -120,9 +131,9 @@ class TrailersH2Connection(ClampedWindowH2Connection):
 
 
 DEFAULT_STREAM_WINDOW_SIZE = 1024 * 1024
-"""The default receive window of each stream of a connection that serves gRPC, in bytes: how much a client may send
-on a call before the handler consumed it. Like the 1 MiB of grpc-java and of Go's HTTP/2 server, instead of HTTP/2's
-default 64 KiB, which limits an upload to about 64 KiB per round trip."""
+"""The default size the receive window of each stream of a connection that serves gRPC may grow to, in bytes, see
+``GrpcH2Connection.streamWindowSize``. Like the 1 MiB of grpc-java and of Go's HTTP/2 server, which have windows of
+this size from the start."""
 
 DEFAULT_CONNECTION_WINDOW_SIZE = 4 * 1024 * 1024
 """The default receive window of a connection that serves gRPC, in bytes, which all its streams share."""
@@ -144,7 +155,8 @@ class GrpcH2Connection(RoloH2Connection):
     * acknowledges the data of gRPC calls on the connection level as it arrives, and on the stream level once the
       handler consumed it. A gRPC handler that reads slowly then holds back its own stream, but not the others on
       the connection.
-    * receives with larger flow-control windows than HTTP/2's default 64 KiB, see ``streamWindowSize`` and
+    * grows the flow-control window of a gRPC call beyond HTTP/2's default 64 KiB while its handler keeps up, as far
+      as the round trip needs, see ``streamWindowSize``, and receives with a larger window for the connection, see
       ``connectionWindowSize``.
     * makes the limits of twisted's Rapid Reset protection (CVE-2023-44487) configurable, since gRPC clients reset a
       stream for every cancelled call or exceeded deadline. ``TwistedGateway`` passes its ``resetTokenBurst`` and
@@ -157,14 +169,23 @@ class GrpcH2Connection(RoloH2Connection):
     """The listener that handles the gRPC calls. Without one, gRPC calls are served like any other request."""
 
     streamWindowSize: int = DEFAULT_STREAM_WINDOW_SIZE
-    """The receive window of each stream in bytes, advertised as ``SETTINGS_INITIAL_WINDOW_SIZE``: how much a client
-    may send on a stream before the server consumed it. An upload gets at most about this much per round trip, and a
-    gRPC handler that doesn't read holds up to this much, for each of the up to 100 concurrent streams."""
+    """The size the receive window of each gRPC call may grow to, in bytes. The window is how much a client may send
+    on a call before the handler consumed it, so an upload gets at most about one window per round trip, and a handler
+    that stops reading holds up to one window, for each of the up to 100 concurrent calls of a connection.
+
+    Every stream starts with HTTP/2's default window of 65,535 bytes, which the server keeps advertising as
+    ``SETTINGS_INITIAL_WINDOW_SIZE``, so the requests that aren't gRPC calls get twisted's windows. The window of a
+    gRPC call grows only while its handler keeps up with the client, waiting for its data, by as much as the handler
+    read (see ``StreamReceiveWindow``), and only as far as the connection's bandwidth-delay product needs, which the
+    server estimates with PINGs (see ``BdpEstimator``): a handler that doesn't read holds no more than 65,535 bytes
+    of its call. HTTP/2 can't shrink a stream's window, so a handler that read and then stops holds up to the window
+    its call grew to. With 65,535, the windows don't grow, and the server sends no PINGs for them."""
 
     connectionWindowSize: int = DEFAULT_CONNECTION_WINDOW_SIZE
     """The receive window of the connection in bytes, which all its streams share: the uploads of all calls together
-    get at most about this much per round trip. The data of gRPC calls is acknowledged on the connection level as it
-    arrives, so this doesn't limit how much the server holds, ``streamWindowSize`` does."""
+    get at most about this much per round trip. The server opens it right after the connection is made. The data of
+    gRPC calls is acknowledged on the connection level as it arrives, so this doesn't limit how much the server holds,
+    the windows of the streams do, see ``streamWindowSize``."""
 
     def __init__(
         self,
@@ -184,7 +205,7 @@ class GrpcH2Connection(RoloH2Connection):
             ``H2Connection._resetTokenBurst``. Ignored before twisted 26.10, see ``RESET_LIMITS_SUPPORTED``.
         :param resetTokenRate: the number of stream resets per second the client may send in the long run, see
             ``H2Connection._resetTokenRate``. Ignored before twisted 26.10.
-        :param streamWindowSize: the receive window of each stream, see ``streamWindowSize``
+        :param streamWindowSize: the size the receive window of each gRPC call may grow to, see ``streamWindowSize``
         :param connectionWindowSize: the receive window of the connection, see ``connectionWindowSize``
         :raises ValueError: if a window is smaller than HTTP/2's default 65,535 bytes, or larger than HTTP/2 allows
         """
@@ -201,7 +222,7 @@ class GrpcH2Connection(RoloH2Connection):
         super().__init__(reactor)
         # nothing was sent yet: ``connectionMade`` initiates the connection
         self.conn = TrailersH2Connection(self.conn.config)
-        advertise_stream_window(self.conn, self.streamWindowSize)
+        self.conn.bdpEstimator = BdpEstimator(self.conn, self.streamWindowSize)
         self.grpcListener = grpcListener
         self._threadpool = threadpool
         self._unacknowledgedConnectionBytes = 0
@@ -227,6 +248,13 @@ class GrpcH2Connection(RoloH2Connection):
             for stream in list(self.streams.values()):
                 if isinstance(stream, GrpcStream):
                     stream.windowUpdated()
+
+    def _handleWindowUpdate(self, event: h2.events.WindowUpdated):
+        if event.stream_id:
+            stream = self.streams.get(event.stream_id)
+            if isinstance(stream, GrpcStream):
+                stream.windowIncremented(event.delta)
+        super()._handleWindowUpdate(event)
 
     def timeoutConnection(self):
         """
@@ -456,7 +484,8 @@ class GrpcStream:
     it runs on the reactor thread.
 
     Inbound data is queued for the handler thread. The stream's flow-control window is opened once the handler
-    consumed the data, so the queue never holds more than the window the server advertised. Outbound data is written
+    consumed the data, so the queue never holds more than the stream's window, which grows while the handler keeps
+    up, see ``dataConsumed``. Outbound data is written
     only as far as the client's flow-control window allows, ``writeData`` returns a ``Deferred`` that fires once all
     of it was handed to the connection.
     """
@@ -508,7 +537,9 @@ class GrpcStream:
         self._threadpool = None
         self._deadlineCall = None
         self._pendingWrite: tuple[memoryview, Deferred] | None = None
-        self._unacknowledgedBytes = 0
+        self._window = StreamReceiveWindow(connection.conn.local_settings.initial_window_size)
+        self._sentData = ForwardedData()
+        self._acknowledgementListener: t.Callable[[int], None] | None = None
         self._doneCallbacks: list[t.Callable[[], None]] | None = []
         self._closedMarkerQueued = False
         self._consumer: t.Callable[[t.Any], None] | None = None
@@ -617,8 +648,8 @@ class GrpcStream:
             return
         if not data:
             # an empty frame, maybe with padding: there's nothing for the handler, but it may count against the
-            # stream's window
-            self.dataConsumed(flowControlledLength)
+            # stream's window. the handler reads nothing, so the window doesn't grow for it
+            self.dataDiscarded(flowControlledLength)
             return
         self._deliver((data, flowControlledLength))
 
@@ -677,7 +708,8 @@ class GrpcStream:
         Hands the inbound side of the stream to a consumer on the reactor thread, instead of the handler thread. The
         consumer receives what was queued for the handler so far, and from then on every ``(data,
         flowControlledLength)`` chunk, and the ``END_OF_REQUEST`` and ``STREAM_CLOSED`` markers. It opens the
-        stream's flow-control window itself, with ``dataConsumed``.
+        stream's flow-control window itself, with ``dataConsumed``, ``dataForwarded`` for data it passes on to another
+        HTTP/2 peer, or ``dataDiscarded`` for data it drops.
 
         :param consumer: the consumer
         """
@@ -689,19 +721,70 @@ class GrpcStream:
                 break
             consumer(item)
 
-    def dataConsumed(self, length: int):
-        """Opens the stream's flow-control window once the handler consumed data, see
-        ``GrpcH2Connection.acknowledgeConnectionData``."""
+    def dataConsumed(self, length: int, waited: bool):
+        """
+        Opens the stream's flow-control window once the handler consumed data, see
+        ``GrpcH2Connection.acknowledgeConnectionData``, and grows it while the handler keeps up, see
+        ``StreamReceiveWindow``.
+
+        :param length: the flow-controlled length of the consumed data
+        :param waited: whether the handler, or the consumer the stream was handed to, had to wait for the data,
+            having consumed everything before
+        """
         if self.closed or self.requestEnded or length <= 0:
             return
-        self._unacknowledgedBytes += length
-        # like h2 does, update the window once half of it was consumed, which keeps the WINDOW_UPDATE frames few,
-        # and the client from stalling: it has sent the whole window only if the handler consumed at least half
-        threshold = self._conn.conn.local_settings.initial_window_size // 2
-        if self._unacknowledgedBytes < threshold:
+        self._openWindow(self._window.consumed(length, waited, self._conn.conn.bdpEstimator.bdp))
+
+    def dataForwarded(self, length: int, waited: bool):
+        """
+        Opens the stream's flow-control window once the consumer the stream was handed to (see ``takeOver``) passed
+        data on to another HTTP/2 peer, which took it into its own window. The window grows while the consumer keeps
+        up, but only by the data the peer acknowledged meanwhile, see ``forwardedDataAcknowledged``: a peer that
+        doesn't read gets no more than its own window holds, and the stream's window doesn't grow for it.
+
+        :param length: the flow-controlled length of the forwarded data
+        :param waited: whether the consumer had to wait for the data, having forwarded everything before
+        """
+        if self.closed or self.requestEnded or length <= 0:
             return
-        increment = self._unacknowledgedBytes
-        self._unacknowledgedBytes = 0
+        self._openWindow(self._window.forwarded(length, waited, self._conn.conn.bdpEstimator.bdp))
+
+    def forwardedDataAcknowledged(self, length: int):
+        """
+        Called when the peer the data was forwarded to acknowledged some of it with a WINDOW_UPDATE frame, see
+        ``ForwardedData``. The stream's window grows by it the next time it's opened.
+
+        :param length: the number of acknowledged bytes
+        """
+        self._window.acknowledged(length)
+
+    def dataDiscarded(self, length: int):
+        """Opens the stream's flow-control window for data no one reads, like the padding of DATA frames, without
+        growing it."""
+        if self.closed or self.requestEnded or length <= 0:
+            return
+        self._openWindow(self._window.discarded(length, self._conn.conn.bdpEstimator.bdp))
+
+    def onDataAcknowledged(self, listener: t.Callable[[int], None]):
+        """
+        Calls ``listener`` on the reactor thread whenever the client acknowledged response data sent on the stream
+        with a WINDOW_UPDATE frame, with the number of bytes acknowledged, see ``ForwardedData``: the client read
+        them. A proxy grows the window of its stream to the upstream by it.
+
+        :param listener: the listener
+        """
+        self._acknowledgementListener = listener
+
+    def windowIncremented(self, increment: int):
+        """Called by the connection when the client sent a WINDOW_UPDATE frame for the stream, before
+        ``windowUpdated``."""
+        acknowledged = self._sentData.windowIncremented(increment)
+        if acknowledged and self._acknowledgementListener is not None:
+            self._acknowledgementListener(acknowledged)
+
+    def _openWindow(self, increment: int):
+        if not increment:
+            return
         try:
             self._conn.conn.increment_flow_control_window(increment, self.streamID)
         except (h2.exceptions.ProtocolError, KeyError):
@@ -760,7 +843,9 @@ class GrpcStream:
             return
         if window <= 0:
             return
-        self._conn.writeDataToStream(self.streamID, bytes(view[:window]))
+        chunk = bytes(view[:window])
+        self._conn.writeDataToStream(self.streamID, chunk)
+        self._sentData.sent(len(chunk))
         if len(view) > window:
             self._pendingWrite = (view[window:], d)
         else:
@@ -949,6 +1034,7 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
         self._stream = stream
         self._reactor = stream._reactor
         self._requestEnded = False
+        self._waited = False
         self.received = False
         """Whether the handler received anything from the stream."""
 
@@ -1090,11 +1176,18 @@ class TwistedGrpcStreamAdapter(GrpcStreamAdapter):
             return None
 
         data, flowControlledLength = item
-        self._callFromThread(stream.dataConsumed, flowControlledLength)
+        waited, self._waited = self._waited, False
+        self._callFromThread(stream.dataConsumed, flowControlledLength, waited)
         return data
 
     def _get(self, timeout: float | None):
-        """Waits for the next inbound item, and gives up when the reactor stops."""
+        """Waits for the next inbound item, and gives up when the reactor stops. Sets ``_waited`` if the buffer was
+        empty, so the handler had to wait for the next item, until ``receive`` hands that item to the handler: a
+        handler that polls with a short timeout waits for the item too, over several calls."""
+        try:
+            return self._stream.inbound.get_nowait()
+        except Empty:
+            self._waited = True
         end = None if timeout is None else time.monotonic() + timeout
         while True:
             wait = 0.5 if end is None else min(0.5, max(0.0, end - time.monotonic()))

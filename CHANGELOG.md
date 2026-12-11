@@ -17,9 +17,15 @@ The notable changes of each rolo release. The format follows
 - `Router.bind(request)`, which matches a request against the rules of a router the way `Router.dispatch` does,
   including gRPC calls. ([#71](https://github.com/localstack/rolo/pull/71))
 - `TwistedGateway.streamWindowSize` and `connectionWindowSize` set the HTTP/2 flow-control windows of connections
-  that serve gRPC, 1 MiB and 4 MiB by default. `resetTokenBurst` and `resetTokenRate` set the limits of Twisted's
-  Rapid Reset protection on them, which Twisted 26.10 and later have.
-  ([#71](https://github.com/localstack/rolo/pull/71))
+  that serve gRPC: the size the window of each gRPC call may grow to, 1 MiB by default, and the window of the
+  connection, 4 MiB by default. `resetTokenBurst` and `resetTokenRate` set the limits of Twisted's Rapid Reset
+  protection on them, which Twisted 26.10 and later have. ([#71](https://github.com/localstack/rolo/pull/71))
+- The window of a gRPC call starts at HTTP/2's default 64 KiB, and grows only while its handler keeps up, as far as
+  the connection's bandwidth-delay product needs, which the server estimates with PINGs like grpc-go does. A handler
+  that doesn't read holds no more than 64 KiB of its call, and the other requests on the connection keep Twisted's
+  windows. `GrpcStreamProxy` receives the upstream's responses the same way, and grows a call's windows by what the
+  client, or the upstream, acknowledged: a call whose client doesn't read holds no more than 64 KiB of the response
+  in the proxy. ([#75](https://github.com/localstack/rolo/pull/75))
 - `rolo.serving.SERVER_HEADER_PASSTHROUGH`: an application that sets this WSGI environ key while handling a request
   gets exactly its own `Server` headers in the response, instead of Twisted's.
   ([#72](https://github.com/localstack/rolo/pull/72))

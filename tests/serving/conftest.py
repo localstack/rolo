@@ -1,4 +1,8 @@
 import datetime
+import queue
+import socket
+import threading
+import time
 
 import pytest
 from cryptography import x509
@@ -52,3 +56,82 @@ def serve_twisted_tls_server(serve_twisted_tcp_server, self_signed_cert):
         return srv
 
     return _create
+
+
+class LatencyRelay:
+    """
+    A TCP relay on ``127.0.0.1`` that delays everything it forwards by half a round-trip time in each direction,
+    without limiting the bandwidth, for tests that need a connection with a round trip.
+    """
+
+    def __init__(self, target_port: int, rtt: float):
+        self.target_port = target_port
+        self.delay = rtt / 2
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sockets: list[socket.socket] = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(("127.0.0.1", self.target_port))
+            for s in (client, upstream):
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.sockets.append(s)
+            self._pump(client, upstream)
+            self._pump(upstream, client)
+
+    def _pump(self, source: socket.socket, target: socket.socket):
+        chunks = queue.SimpleQueue()
+
+        def receive():
+            while True:
+                try:
+                    data = source.recv(256 * 1024)
+                except OSError:
+                    data = b""
+                chunks.put((time.monotonic() + self.delay, data))
+                if not data:
+                    return
+
+        def send():
+            while True:
+                due, data = chunks.get()
+                wait = due - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                try:
+                    if not data:
+                        target.shutdown(socket.SHUT_WR)
+                        return
+                    target.sendall(data)
+                except OSError:
+                    return
+
+        threading.Thread(target=receive, daemon=True).start()
+        threading.Thread(target=send, daemon=True).start()
+
+    def close(self):
+        self.sock.close()
+        for s in self.sockets:
+            s.close()
+
+
+@pytest.fixture
+def latency_relay():
+    """Factory fixture for a ``LatencyRelay`` to a port, with a round-trip time in seconds."""
+    relays = []
+
+    def _start(target_port: int, rtt: float) -> LatencyRelay:
+        relay = LatencyRelay(target_port, rtt)
+        relays.append(relay)
+        return relay
+
+    yield _start
+
+    for _relay in relays:
+        _relay.close()

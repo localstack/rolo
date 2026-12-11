@@ -33,7 +33,13 @@ from .twisted_grpc import (
     GrpcStream,
     TwistedGrpcStreamAdapter,
 )
-from .twisted_h2 import advertise_stream_window, check_window_size, open_connection_window
+from .twisted_h2 import (
+    BdpEstimator,
+    ForwardedData,
+    StreamReceiveWindow,
+    check_window_size,
+    open_connection_window,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -70,8 +76,13 @@ class GrpcStreamProxy:
     ``REFUSED_STREAM`` reset.
 
     A connection carries as many concurrent calls as the upstream allows with ``SETTINGS_MAX_CONCURRENT_STREAMS``,
-    the proxy opens more connections as needed. The connections receive with the same flow-control windows as the
-    connections that serve gRPC, see ``GrpcH2Connection.streamWindowSize`` and ``connectionWindowSize``.
+    the proxy opens more connections as needed. The connections receive like the connections that serve gRPC, see
+    ``GrpcH2Connection.streamWindowSize`` and ``connectionWindowSize``: the window of a call's response starts at
+    HTTP/2's default 65,535 bytes, and grows only while the client keeps up with the response, as far as the
+    connection's bandwidth-delay product needs. It grows by what the client acknowledged with WINDOW_UPDATE frames,
+    since the data a client holds in its own window doesn't show that it read anything: a call whose client doesn't
+    read holds no more than 65,535 bytes of the response in the proxy. Likewise, the window of a call's request grows
+    only while the upstream keeps up with it, by what the upstream acknowledged.
     """
 
     def __init__(
@@ -86,8 +97,10 @@ class GrpcStreamProxy:
         :param upstream: the URL of the upstream server, like ``http://127.0.0.1:50051``
         :param reactor: the reactor, by default the global one
         :param connect_timeout: the seconds to wait for a connection to the upstream to be established
-        :param stream_window_size: the receive window of each stream to the upstream in bytes: how much of a response
-            the upstream may send before the client took it. A call whose client doesn't read holds up to this much.
+        :param stream_window_size: the size the receive window of each stream to the upstream may grow to, in
+            bytes: how much of a response the upstream may send before the client took it. A call whose client stops
+            reading holds up to the window its stream grew to, and one whose client doesn't read at all no more than
+            65,535 bytes.
         :param connection_window_size: the receive window of each connection to the upstream in bytes, which all its
             streams share
         :raises ValueError: if the upstream isn't a cleartext HTTP URL, or a window is smaller than HTTP/2's default
@@ -175,8 +188,12 @@ class _ForwardedCall:
         self._toUpstream: deque = deque()
         self._toDownstream: deque = deque()
         self._writing = False
+        self._writtenRightAway = False
         self._flushingDownstream = False
-        self._unacknowledgedBytes = 0
+        self._window: StreamReceiveWindow | None = None
+        """The receive window of the call's stream to the upstream."""
+        self._sentUpstream = ForwardedData()
+        """The request data sent on the stream to the upstream, which the upstream acknowledges."""
         self._sent: list[bytes] | None = []
         """The request data sent to the upstream, kept to replay the call, or ``None`` once it can't be replayed."""
         self._sentBytes = 0
@@ -184,6 +201,7 @@ class _ForwardedCall:
 
     def start(self):
         self.downstream.takeOver(self.downstreamReceived)
+        self.downstream.onDataAcknowledged(self._downstreamAcknowledged)
         if not self.cancelled:
             self.pool.acquire(self)
 
@@ -196,7 +214,7 @@ class _ForwardedCall:
         if self._upstreamClosed:
             # the upstream ended the call, the rest of the request goes nowhere
             if item is not END_OF_REQUEST:
-                self.downstream.dataConsumed(item[1])
+                self.downstream.dataDiscarded(item[1])
             return
         if item is END_OF_REQUEST:
             self._toUpstream.append(END_OF_REQUEST)
@@ -210,8 +228,12 @@ class _ForwardedCall:
                 last[0] += data
                 last[1] += flowControlledLength
             else:
-                self._toUpstream.append([data, flowControlledLength, 0])
+                self._toUpstream.append([data, flowControlledLength, 0, False])
         self._flushToUpstream()
+        # the data the upstream didn't take right away is queued for it
+        for queuedItem in self._toUpstream:
+            if queuedItem is not END_OF_REQUEST:
+                queuedItem[3] = True
 
     def _downstreamClosed(self):
         if self.downstream.cancelCode is None:
@@ -245,10 +267,19 @@ class _ForwardedCall:
             self.upstreamFailed(f"Could not forward the call to the upstream: {e}")
             return
         self.upstream = connection
+        self._window = StreamReceiveWindow(connection.conn.local_settings.initial_window_size)
+        self._sentUpstream = ForwardedData()
         self._flushToUpstream()
 
     def upstreamWindowUpdated(self):
         self._flushToUpstream()
+
+    def upstreamWindowIncremented(self, increment: int):
+        """Called for a WINDOW_UPDATE frame of the upstream for the call's stream, before ``upstreamWindowUpdated``:
+        the upstream read the request data it acknowledges, so the client's window may grow by it."""
+        acknowledged = self._sentUpstream.windowIncremented(increment)
+        if acknowledged:
+            self.downstream.forwardedDataAcknowledged(acknowledged)
 
     def _flushToUpstream(self):
         if self.upstream is None or self._upstreamClosed:
@@ -281,7 +312,7 @@ class _ForwardedCall:
                 self.upstream.callFinished(self.streamID)
             return False
 
-        data, flowControlledLength, offset = item
+        data, flowControlledLength, offset, queued = item
         if offset < len(data):
             window = min(
                 conn.local_flow_control_window(self.streamID), conn.max_outbound_frame_size
@@ -291,12 +322,15 @@ class _ForwardedCall:
             end = min(len(data), offset + window)
             chunk = bytes(data[offset:end])
             conn.send_data(self.streamID, chunk)
+            self._sentUpstream.sent(len(chunk))
             self._keepForReplay(chunk)
             item[2] = offset = end
         if offset == len(data):
             self._toUpstream.popleft()
-            # the upstream took the data, so the client may send more
-            self.downstream.dataConsumed(flowControlledLength)
+            # the upstream took the data into its window, so the client may send more. the proxy keeps up with the
+            # client if the upstream took the data as soon as it arrived, but the client's window grows only by what
+            # the upstream acknowledged, see ``upstreamWindowIncremented``
+            self.downstream.dataForwarded(flowControlledLength, waited=not queued)
         return True
 
     def _keepForReplay(self, data: bytes):
@@ -332,7 +366,7 @@ class _ForwardedCall:
         # the client's window was opened when the data was first sent, so the replayed data doesn't count again.
         # data the client sent meanwhile is still queued, behind the data already sent, which includes the start of
         # a partly sent item
-        replayed = [[data, 0, 0] for data in self._sent]
+        replayed = [[data, 0, 0, True] for data in self._sent]
         if self._requestEnded:
             replayed.append(END_OF_REQUEST)
         self._toUpstream.extendleft(reversed(replayed))
@@ -359,7 +393,9 @@ class _ForwardedCall:
         self._flushToDownstream()
 
     def upstreamData(self, data: bytes, flowControlledLength: int):
-        self._toDownstream.append(("data", data, flowControlledLength))
+        # data behind other data, or behind a write that waits for the client's window, is queued for the client
+        queued = self._writing or bool(self._toDownstream)
+        self._toDownstream.append(("data", data, flowControlledLength, queued))
         self._flushToDownstream()
 
     def upstreamTrailers(self, trailers: RawHeaders):
@@ -413,7 +449,7 @@ class _ForwardedCall:
     def _dropRequest(self):
         for item in self._toUpstream:
             if item is not END_OF_REQUEST:
-                self.downstream.dataConsumed(item[1])
+                self.downstream.dataDiscarded(item[1])
         self._toUpstream.clear()
 
     def _flushToDownstream(self):
@@ -443,10 +479,14 @@ class _ForwardedCall:
         if kind == "headers":
             downstream.sendHeaders(validate_headers(args[0]))
         elif kind == "data":
-            data, flowControlledLength = args
+            data, flowControlledLength, queued = args
             self._writing = True
-            # may fire right away, while the loop in ``_flushToDownstream`` continues
-            downstream.writeData(data).addBoth(self._dataWritten, flowControlledLength)
+            d = downstream.writeData(data)
+            # fires right away if the client's window had room, while the loop in ``_flushToDownstream`` continues:
+            # the client keeps up with the upstream if it took the data as soon as it arrived
+            self._writtenRightAway = not queued
+            d.addBoth(self._dataWritten, flowControlledLength)
+            self._writtenRightAway = False
         elif kind == "trailers":
             downstream.sendTrailers(validate_headers(args[0], trailers=downstream.headersSent))
         elif kind == "end":
@@ -457,22 +497,30 @@ class _ForwardedCall:
         if isinstance(result, Failure):
             # the client went away, ``_downstreamClosed`` resets the upstream
             return None
-        self._acknowledgeUpstream(flowControlledLength)
+        self._acknowledgeUpstream(flowControlledLength, waited=self._writtenRightAway)
         self._flushToDownstream()
         return None
 
-    def _acknowledgeUpstream(self, length: int):
-        """Opens the upstream stream's flow-control window once the client took the data."""
+    def _downstreamAcknowledged(self, length: int):
+        """The client acknowledged response data with a WINDOW_UPDATE frame, so it read it: the window of the
+        upstream stream may grow by it, see ``StreamReceiveWindow.acknowledged``."""
+        if self._window is not None:
+            self._window.acknowledged(length)
+
+    def _acknowledgeUpstream(self, length: int, waited: bool):
+        """Opens the upstream stream's flow-control window once the client took the data into its window, and grows
+        it while the client keeps up, by what it acknowledged, see ``StreamReceiveWindow.forwarded``.
+
+        :param length: the flow-controlled length of the data
+        :param waited: whether the client took the data as soon as it arrived, having taken everything before
+        """
         if self.upstream is None or self._responseEnded or length <= 0:
             return
-        self._unacknowledgedBytes += length
-        conn = self.upstream.conn
-        if self._unacknowledgedBytes < conn.local_settings.initial_window_size // 2:
+        increment = self._window.forwarded(length, waited, self.upstream.bdpEstimator.bdp)
+        if not increment:
             return
-        increment = self._unacknowledgedBytes
-        self._unacknowledgedBytes = 0
         try:
-            conn.increment_flow_control_window(increment, self.streamID)
+            self.upstream.conn.increment_flow_control_window(increment, self.streamID)
         except (h2.exceptions.ProtocolError, KeyError):
             return
         self.upstream.flush()
@@ -517,7 +565,8 @@ class _UpstreamConnection(Protocol):
         self.conn = _DrainingH2Connection(
             h2.config.H2Configuration(client_side=True, header_encoding=None)
         )
-        advertise_stream_window(self.conn, pool.streamWindowSize)
+        self.bdpEstimator = BdpEstimator(self.conn, pool.streamWindowSize)
+        """Estimates the bandwidth-delay product, which the windows of the streams may grow to."""
         self.connectionWindowAckThreshold = pool.connectionWindowSize // 4
         """The number of received bytes after which the connection's flow-control window is opened, like
         ``GrpcH2Connection.connectionWindowAckThreshold``."""
@@ -584,6 +633,8 @@ class _UpstreamConnection(Protocol):
             self.flush()
             self.transport.loseConnection()
             return
+        # ``flush`` writes the PING it may send
+        self.bdpEstimator.eventsReceived(events)
         for event in events:
             try:
                 self._handleEvent(event)
@@ -605,6 +656,7 @@ class _UpstreamConnection(Protocol):
                 call = self.calls.get(event.stream_id)
                 if call is not None:
                     call.upstreamTookCall()
+                    call.upstreamWindowIncremented(event.delta)
                     call.upstreamWindowUpdated()
             else:
                 for call in list(self.calls.values()):
