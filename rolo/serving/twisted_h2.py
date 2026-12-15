@@ -149,8 +149,10 @@ class StreamReceiveWindow:
     it read otherwise.
 
     A proxy forwards the data to another HTTP/2 peer instead of reading it, see ``forwarded``. The peer has the data
-    once it fit the peer's window, but read it only once it acknowledged it with a WINDOW_UPDATE frame, see
-    ``acknowledged``: a peer that never reads gets the data its own window holds, and the proxy's window doesn't grow.
+    once it fit the peer's window, but counts as read only once the peer acknowledged it with a WINDOW_UPDATE frame,
+    see ``acknowledged``: a peer that never acknowledges gets the data its own window holds, and the proxy's window
+    doesn't grow. An acknowledgement doesn't prove that the peer read the data, see ``ForwardedData``, so a proxy's
+    stream holds no more than the window it started with plus what the peer acknowledged.
     """
 
     def __init__(self, size: int):
@@ -196,7 +198,8 @@ class StreamReceiveWindow:
     def acknowledged(self, length: int):
         """
         Called when the peer a proxy forwards the data to acknowledged forwarded data with a WINDOW_UPDATE frame for
-        its stream: the peer read it. The window grows by it the next time it's opened.
+        its stream, which is taken as the peer having read it, see ``ForwardedData``. The window grows by it the next
+        time it's opened.
 
         :param length: the number of acknowledged bytes, no more than were forwarded and not acknowledged before
         """
@@ -238,6 +241,16 @@ class ForwardedData:
     for the stream acknowledges it, see ``StreamReceiveWindow.acknowledged``. A peer may open its window before it
     received anything, like a client that grows its windows with WINDOW_UPDATE frames: that doesn't show it read
     anything, so an increment counts only for data sent and not acknowledged yet.
+
+    That is an upper bound of what the peer read, not a measurement. A WINDOW_UPDATE frame doesn't tell why the peer
+    sent it, so one that covers sent data counts as an acknowledgement of it, also when the peer:
+
+    * acknowledges data as it arrives, not once its application read it,
+    * enlarges the window of the stream after data was sent on it, without having read that data,
+    * sent the frame before the data reached it: data counts as sent once it was handed to the connection, not once
+      the peer received it.
+
+    Such a peer grows the proxy's window without reading. The limit of ``StreamReceiveWindow`` bounds that.
     """
 
     def __init__(self):

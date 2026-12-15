@@ -218,9 +218,17 @@ client keeps up with the response, as far as the connection to the upstream need
 `stream_window_size`, and its `connection_window_size` sets the window of each connection to the upstream.
 The proxy passes the response on to the client as far as the client's own window allows, which doesn't show that the
 client read any of it, so the window grows only by what the client acknowledged with WINDOW_UPDATE frames: a call
-whose client doesn't read holds no more than 64 KiB of the response in the proxy, however large the client's window.
+whose client acknowledges nothing holds no more than 64 KiB of the response in the proxy, however large the window
+the client started with.
 Likewise, the window of a call the proxy forwards grows only while the upstream keeps up with the request, by what the
 upstream acknowledged.
+
+A WINDOW_UPDATE frame doesn't tell why the peer sent it, so the proxy takes every one that covers data it sent on the
+stream as the peer having read that data.
+That is right for a peer that acknowledges data once its application read it.
+A peer that acknowledges data as it arrives, or that enlarges the window of a stream after it received data on it,
+grows the proxy's window without reading: the proxy then holds up to 64 KiB and what the peer acknowledged, and never
+more than `stream_window_size`, which is what it held with static windows.
 
 Until a peer acknowledges data, the proxy can't tell whether it reads, so a peer that acknowledges in large steps gets
 a window of 64 KiB until its first step.

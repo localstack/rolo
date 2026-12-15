@@ -24,8 +24,8 @@ The notable changes of each rolo release. The format follows
   the connection's bandwidth-delay product needs, which the server estimates with PINGs like grpc-go does. A handler
   that doesn't read holds no more than 64 KiB of its call, and the other requests on the connection keep Twisted's
   windows. `GrpcStreamProxy` receives the upstream's responses the same way, and grows a call's windows by what the
-  client, or the upstream, acknowledged: a call whose client doesn't read holds no more than 64 KiB of the response
-  in the proxy. ([#75](https://github.com/localstack/rolo/pull/75))
+  client, or the upstream, acknowledged: a call whose client acknowledges nothing holds no more than 64 KiB of the
+  response in the proxy. ([#75](https://github.com/localstack/rolo/pull/75))
 - `rolo.serving.SERVER_HEADER_PASSTHROUGH`: an application that sets this WSGI environ key while handling a request
   gets exactly its own `Server` headers in the response, instead of Twisted's.
   ([#72](https://github.com/localstack/rolo/pull/72))
