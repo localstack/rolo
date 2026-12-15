@@ -75,15 +75,19 @@ class TrailersH2Connection(ClampedWindowH2Connection):
     windowSettingsChanged: bool
     """Set when the client changed its initial window size, which changes the send windows of all streams without a
     WINDOW_UPDATE frame."""
-    bdpEstimator: BdpEstimator | None
-    """Estimates the bandwidth-delay product from the received data, if set."""
+    bdpEstimator: BdpEstimator
+    """Estimates the bandwidth-delay product from the received data."""
 
-    def __init__(self, config: h2.config.H2Configuration):
+    def __init__(self, config: h2.config.H2Configuration, streamWindowSize: int):
+        """
+        :param config: the configuration of the h2 connection
+        :param streamWindowSize: the largest window of a gRPC call's stream, which limits the estimate
+        """
         super().__init__(config=config)
         self.pendingTrailers = {}
         self.grpcStreams = set()
         self.windowSettingsChanged = False
-        self.bdpEstimator = None
+        self.bdpEstimator = BdpEstimator(self, streamWindowSize)
 
     def end_stream(self, stream_id: int) -> None:
         # twisted's sending loop calls this without error handling, and stops for good on an error, which would
@@ -115,12 +119,11 @@ class TrailersH2Connection(ClampedWindowH2Connection):
 
     def receive_data(self, data):
         events = super().receive_data(data)
-        if self.bdpEstimator is not None:
-            # only the data of gRPC calls counts, since the windows of other requests don't grow. that of a call whose
-            # HEADERS frame came along doesn't either, since twisted dispatches the call only after this: a small
-            # unary call sends no PING. twisted writes the PING it may send with the rest, at the end of
-            # ``H2Connection.dataReceived``
-            self.bdpEstimator.eventsReceived(events, self.grpcStreams)
+        # only the data of gRPC calls counts, since the windows of other requests don't grow. that of a call whose
+        # HEADERS frame came along doesn't either, since twisted dispatches the call only after this: a small unary
+        # call sends no PING. twisted writes the PING it may send with the rest, at the end of
+        # ``H2Connection.dataReceived``
+        self.bdpEstimator.eventsReceived(events, self.grpcStreams)
         for event in events:
             if (
                 isinstance(event, h2.events.RemoteSettingsChanged)
@@ -221,8 +224,7 @@ class GrpcH2Connection(RoloH2Connection):
             self.connectionWindowSize = connectionWindowSize
         super().__init__(reactor)
         # nothing was sent yet: ``connectionMade`` initiates the connection
-        self.conn = TrailersH2Connection(self.conn.config)
-        self.conn.bdpEstimator = BdpEstimator(self.conn, self.streamWindowSize)
+        self.conn = TrailersH2Connection(self.conn.config, self.streamWindowSize)
         self.grpcListener = grpcListener
         self._threadpool = threadpool
         self._unacknowledgedConnectionBytes = 0

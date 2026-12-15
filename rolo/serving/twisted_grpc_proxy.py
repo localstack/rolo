@@ -188,7 +188,6 @@ class _ForwardedCall:
         self._toUpstream: deque = deque()
         self._toDownstream: deque = deque()
         self._writing = False
-        self._writtenRightAway = False
         self._flushingDownstream = False
         self._window: StreamReceiveWindow | None = None
         """The receive window of the call's stream to the upstream."""
@@ -482,22 +481,20 @@ class _ForwardedCall:
             data, flowControlledLength, queued = args
             self._writing = True
             d = downstream.writeData(data)
-            # fires right away if the client's window had room, while the loop in ``_flushToDownstream`` continues:
+            # has fired already if the client's window had room, and the loop in ``_flushToDownstream`` continues:
             # the client keeps up with the upstream if it took the data as soon as it arrived
-            self._writtenRightAway = not queued
-            d.addBoth(self._dataWritten, flowControlledLength)
-            self._writtenRightAway = False
+            d.addBoth(self._dataWritten, flowControlledLength, not queued and d.called)
         elif kind == "trailers":
             downstream.sendTrailers(validate_headers(args[0], trailers=downstream.headersSent))
         elif kind == "end":
             downstream.endStream()
 
-    def _dataWritten(self, result, flowControlledLength: int):
+    def _dataWritten(self, result, flowControlledLength: int, rightAway: bool):
         self._writing = False
         if isinstance(result, Failure):
             # the client went away, ``_downstreamClosed`` resets the upstream
             return None
-        self._acknowledgeUpstream(flowControlledLength, waited=self._writtenRightAway)
+        self._acknowledgeUpstream(flowControlledLength, waited=rightAway)
         self._flushToDownstream()
         return None
 
