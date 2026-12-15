@@ -287,3 +287,33 @@ class TestForwardedData:
         assert forwarded.windowIncremented(1024 * 1024) == 0
         forwarded.sent(10_000)
         assert forwarded.windowIncremented(4_000) == 4_000
+
+    def test_window_enlarged_after_data_counts_as_acknowledged(self):
+        """A WINDOW_UPDATE frame doesn't tell why the peer sent it: one that enlarges the window after data was sent
+        can't be told from one that acknowledges that data, so it counts, but for no more than was sent."""
+        forwarded = ForwardedData()
+        forwarded.sent(DEFAULT_WINDOW_SIZE)
+
+        assert forwarded.windowIncremented(16_384) == 16_384
+        assert forwarded.windowIncremented(1024 * 1024) == DEFAULT_WINDOW_SIZE - 16_384
+        assert forwarded.windowIncremented(1024 * 1024) == 0
+
+    def test_enlarged_window_grows_the_proxys_window_up_to_the_limit(self):
+        """A peer that holds a full window without reading it, and then enlarges its window, grows the window of the
+        proxy that forwards to it like one that read: by no more than was sent to it, and never beyond the limit."""
+        limit = 2 * DEFAULT_WINDOW_SIZE
+        forwarded = ForwardedData()
+        window = StreamReceiveWindow(DEFAULT_WINDOW_SIZE)
+        # the peer took all of its window right away, the last of it since the proxy's window was opened
+        forwarded.sent(DEFAULT_WINDOW_SIZE)
+        assert window.forwarded(10_000, waited=True, limit=limit) == 0
+
+        window.acknowledged(forwarded.windowIncremented(16_384))
+        assert window.forwarded(10_000, waited=False, limit=limit) == 20_000 + 16_384
+        assert window.size == DEFAULT_WINDOW_SIZE + 16_384
+
+        forwarded.sent(10 * DEFAULT_WINDOW_SIZE)
+        assert window.forwarded(10_000, waited=True, limit=limit) == 0
+        window.acknowledged(forwarded.windowIncremented(10 * DEFAULT_WINDOW_SIZE))
+        window.forwarded(20_000, waited=False, limit=limit)
+        assert window.size == limit

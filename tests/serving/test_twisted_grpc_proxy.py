@@ -1,5 +1,6 @@
 """Tests for ``GrpcStreamProxy``, with grpcio clients and upstreams, and raw HTTP/2 where the tests compare frames."""
 
+import contextlib
 import socket
 import threading
 import time
@@ -1213,6 +1214,51 @@ class TestUpstreamWindows:
         assert client_window < state["sent"] <= client_window + 65535
         call = forwarder._pool.connections[0].calls[1]
         assert call._window.size == 65535
+
+    def test_response_window_of_a_client_that_enlarges_its_window(
+        self, scripted_upstream, serve_proxy, raw_client
+    ):
+        """A client that doesn't read, but enlarges the window of its stream after it received data, can't be told
+        from one that acknowledges that data: the window of the call's response may grow for it, depending on when
+        the client enlarges its window, but never beyond the proxy's ``stream_window_size``, and the proxy holds no
+        more than that window of the response."""
+        enlargement = 512 * 1024
+        proxy = []
+        upstream, state = self._responding_upstream(scripted_upstream, proxy, 4 * LARGE)
+        server, forwarder = serve_proxy(f"http://127.0.0.1:{upstream.port}")
+        proxy.append(forwarder)
+        client = raw_client(server.port)
+        client.acknowledge = False
+        # the connection's window never holds the response back
+        client.conn.increment_flow_control_window(8 * LARGE)
+
+        def received() -> int:
+            """Reads until the proxy sends no more, returns how much of the response arrived."""
+            with contextlib.suppress(TimeoutError):
+                while True:
+                    client.read(0.5)
+            return sum(
+                e.flow_controlled_length
+                for e in client.events[stream_id]
+                if isinstance(e, h2.events.DataReceived)
+            )
+
+        stream_id = client.start(b"/test.Scripted/Download", end_stream=True)
+        assert poll_condition(lambda: state["sent"] > 0, timeout=5)
+        assert received() == 65535
+        call = forwarder._pool.connections[0].calls[1]
+        assert call._window.size == 65535
+
+        # more than twice the largest window, without reading anything
+        steps = 5
+        for _ in range(steps):
+            client.conn.increment_flow_control_window(enlargement, stream_id)
+            client._flush()
+            arrived = received()
+
+        assert arrived == 65535 + steps * enlargement
+        assert 65535 <= call._window.size <= DEFAULT_STREAM_WINDOW_SIZE
+        assert 0 < state["sent"] - arrived <= call._window.size
 
     def test_response_window_grows_while_the_client_keeps_up(
         self, scripted_upstream, serve_proxy, raw_client

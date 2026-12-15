@@ -227,8 +227,8 @@ A WINDOW_UPDATE frame doesn't tell why the peer sent it, so the proxy takes ever
 stream as the peer having read that data.
 That is right for a peer that acknowledges data once its application read it.
 A peer that acknowledges data as it arrives, or that enlarges the window of a stream after it received data on it,
-grows the proxy's window without reading: the proxy then holds up to 64 KiB and what the peer acknowledged, and never
-more than `stream_window_size`, which is what it held with static windows.
+can grow the proxy's window without reading: the proxy then holds up to 64 KiB and what the peer acknowledged, and
+never more than `stream_window_size`, which is what it held with static windows.
 
 Until a peer acknowledges data, the proxy can't tell whether it reads, so a peer that acknowledges in large steps gets
 a window of 64 KiB until its first step.
