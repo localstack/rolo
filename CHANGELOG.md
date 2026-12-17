@@ -1,0 +1,39 @@
+# Changelog
+
+The notable changes of each rolo release. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The releases up to 0.8.9 are described in the
+[GitHub releases](https://github.com/localstack/rolo/releases).
+
+## Unreleased
+
+### Added
+
+- Native gRPC serving through Twisted: `TwistedGateway(gateway, grpc=True)` serves gRPC calls over HTTP/2, next to
+  other requests on the same connection. The calls reach the gateway as `rolo.grpc.GrpcRequest` through
+  `Gateway.accept_grpc`, see [gRPC](docs/grpc.md).
+  ([#71](https://github.com/localstack/rolo/pull/71))
+- `rolo.serving.twisted_grpc_proxy.GrpcStreamProxy`, which forwards gRPC calls to an upstream server at the HTTP/2
+  stream level. ([#71](https://github.com/localstack/rolo/pull/71))
+- `Router.bind(request)`, which matches a request against the rules of a router the way `Router.dispatch` does,
+  including gRPC calls. ([#71](https://github.com/localstack/rolo/pull/71))
+- `TwistedGateway.streamWindowSize` and `connectionWindowSize` set the HTTP/2 flow-control windows of connections
+  that serve gRPC, 1 MiB and 4 MiB by default. `resetTokenBurst` and `resetTokenRate` set the limits of Twisted's
+  Rapid Reset protection on them, which Twisted 26.10 and later have.
+  ([#71](https://github.com/localstack/rolo/pull/71))
+- `rolo.serving.SERVER_HEADER_PASSTHROUGH`: an application that sets this WSGI environ key while handling a request
+  gets exactly its own `Server` headers in the response, instead of Twisted's.
+  ([#72](https://github.com/localstack/rolo/pull/72))
+
+### Changed
+
+- A `Router` matches requests with the `GRPC` method, which gRPC calls have, only against rules that list `GRPC` in
+  their methods: a rule without methods matches any HTTP method, but no gRPC call.
+  ([#71](https://github.com/localstack/rolo/pull/71))
+- **New `Router` invariant:** a router keeps a copy of its rules for gRPC calls, which `add`, `add_rule` and `remove`
+  keep up to date. Change the rules only through these methods: changing `router.url_map` itself, or assigning a new
+  map to it, leaves gRPC calls matching the old rules. ([#71](https://github.com/localstack/rolo/pull/71))
+
+### Fixed
+
+- Twisted's HTTP/2 connections stopped sending on all their streams when a client shrank its flow-control window
+  while response data was queued. ([#73](https://github.com/localstack/rolo/pull/73))
