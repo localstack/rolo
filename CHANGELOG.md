@@ -6,6 +6,8 @@ The notable changes of each rolo release. The format follows
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-17
+
 ### Added
 
 - Native gRPC serving through Twisted: `TwistedGateway(gateway, grpc=True)` serves gRPC calls over HTTP/2, next to
