@@ -38,6 +38,7 @@ from twisted.web._http2 import _END_STREAM_SENTINEL
 from rolo.grpc.adapter import GrpcEnvironment, GrpcListener, GrpcStreamAdapter
 from rolo.grpc.errors import CallCancelledError
 from rolo.grpc.protocol import (
+    GRPC_METHOD,
     RawHeaders,
     is_grpc_request,
     parse_timeout,
@@ -598,7 +599,7 @@ class GrpcStream:
         serverName = _hostname(authority) if authority else getattr(host, "host", "")
 
         environ = {
-            "REQUEST_METHOD": "GRPC",
+            "REQUEST_METHOD": GRPC_METHOD,
             "SCRIPT_NAME": "",
             "PATH_INFO": unquote_to_bytes(path).decode("latin-1"),
             "QUERY_STRING": query.decode("latin-1"),

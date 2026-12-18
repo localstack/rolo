@@ -6,6 +6,7 @@ from typing import overload
 from werkzeug import Request, Response
 from werkzeug.routing import BaseConverter, Map, MapAdapter, Rule, RuleFactory
 
+from rolo.grpc.protocol import GRPC_METHOD
 from rolo.request import get_raw_path
 
 from .converter import PortConverter, RegexConverter
@@ -16,7 +17,7 @@ if t.TYPE_CHECKING:
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
-OPT_IN_METHODS = frozenset({"GRPC"})
+OPT_IN_METHODS = frozenset({GRPC_METHOD})
 """Request methods that only match rules that list them in their methods. A rule without methods matches any
 method, but an endpoint that doesn't know gRPC must never receive a gRPC call (``GRPC``)."""
 

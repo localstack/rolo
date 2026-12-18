@@ -6,6 +6,12 @@ The notable changes of each rolo release. The format follows
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-18
+
+### Added
+
+- `rolo.grpc.GRPC_METHOD`, the request method of gRPC calls (`"GRPC"`), to reference instead of hardcoding it.
+
 ## 0.9.0 - 2026-12-17
 
 ### Added
