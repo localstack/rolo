@@ -56,7 +56,7 @@ class GrpcStreamProxy:
 
         proxy = GrpcStreamProxy("http://127.0.0.1:50051")
 
-        @route("/<path:path>", methods=["GRPC"])
+        @route("/<path:path>", methods=[GRPC_METHOD])
         def forward(request: GrpcRequest, path: str):
             proxy.forward(request)
 

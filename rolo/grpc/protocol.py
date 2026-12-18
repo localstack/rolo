@@ -21,6 +21,10 @@ other values are ``str``."""
 RawHeaders: t.TypeAlias = list[tuple[bytes, bytes]]
 """An HTTP/2 header block as a list of ``(name, value)`` pairs, pseudo-headers included."""
 
+GRPC_METHOD = "GRPC"
+"""The artificial request method of gRPC calls. On the wire a gRPC call is a ``POST``, rolo hands it to the
+application with this method instead, so routes opt in to gRPC calls with ``methods=[GRPC_METHOD]``."""
+
 GRPC_CONTENT_TYPE = b"application/grpc"
 
 MESSAGE_HEADER = struct.Struct(">BI")

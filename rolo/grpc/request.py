@@ -12,7 +12,7 @@ from werkzeug.wsgi import _get_server
 from .adapter import GrpcEnvironment, GrpcListener, GrpcStreamAdapter
 from .call import GrpcCall
 from .errors import CallCancelledError, GrpcError
-from .protocol import Metadata, decode_metadata
+from .protocol import GRPC_METHOD, Metadata, decode_metadata
 from .status import StatusCode, from_http_status
 
 LOG = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ LOG = logging.getLogger(__name__)
 class GrpcRequest(_SansIORequest):
     """
     A gRPC call as an HTTP request. The request method is the artificial ``GRPC`` method, so routes have to opt in
-    to gRPC calls, like with ``@route("/<path:path>", methods=["GRPC"])``, and endpoints that don't know gRPC never
+    to gRPC calls, like with ``@route("/<path:path>", methods=[GRPC_METHOD])``, and endpoints that don't know gRPC never
     receive one: a ``Router`` doesn't match gRPC calls against rules without methods. The path is the gRPC method,
     like ``/google.pubsub.v1.Publisher/Publish``, and the host comes from the ``:authority`` pseudo-header.
 
@@ -48,7 +48,7 @@ class GrpcRequest(_SansIORequest):
             headers = Headers(EnvironHeaders(environ))
 
         super().__init__(
-            method=environ.get("REQUEST_METHOD", "GRPC"),
+            method=environ.get("REQUEST_METHOD", GRPC_METHOD),
             scheme=environ.get("wsgi.url_scheme", "http"),
             server=_get_server(environ),
             root_path=_wsgi_decoding_dance(environ.get("SCRIPT_NAME") or ""),

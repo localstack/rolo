@@ -23,6 +23,7 @@ ALPN over TLS. gRPC-Web is not gRPC, and is served like any other HTTP request.
 ## gRPC requests
 
 Like websocket requests, gRPC calls use an artificial HTTP method, `GRPC`, so routes opt in to gRPC calls.
+The method is available as the constant `rolo.grpc.GRPC_METHOD`.
 A `Router` matches a gRPC call only against rules that list `GRPC` in their methods: a rule without methods matches
 any HTTP method, but no gRPC call, so endpoints that don't know gRPC never receive one.
 Code that matches requests against the rules of a `Router` itself gets the same behavior with `Router.bind(request)`,
@@ -33,10 +34,10 @@ The path of a gRPC call is the gRPC method, and the host comes from the `:author
 
 ```python
 from rolo import route
-from rolo.grpc import GrpcRequest, StatusCode
+from rolo.grpc import GRPC_METHOD, GrpcRequest, StatusCode
 
 
-@route("/echo.Echo/Bidi", methods=["GRPC"])
+@route("/echo.Echo/Bidi", methods=[GRPC_METHOD])
 def bidi(request: GrpcRequest):
     for message in request.call:
         request.call.send(message)
@@ -106,13 +107,13 @@ at the HTTP/2 stream level:
 
 ```python
 from rolo import route
-from rolo.grpc import GrpcRequest
+from rolo.grpc import GRPC_METHOD, GrpcRequest
 from rolo.serving.twisted_grpc_proxy import GrpcStreamProxy
 
 proxy = GrpcStreamProxy("http://127.0.0.1:50051")
 
 
-@route("/<path:path>", methods=["GRPC"])
+@route("/<path:path>", methods=[GRPC_METHOD])
 def forward(request: GrpcRequest, path: str):
     proxy.forward(request)
 ```
