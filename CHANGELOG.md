@@ -6,6 +6,11 @@ The notable changes of each rolo release. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- The ASGI bridge dropped the body of the last `http.request` event. Servers like uvicorn send the last chunk of a
+  request there, so handlers got a truncated body, or an empty one if the request fit into a single event.
+
 ## 0.9.1 - 2026-12-18
 
 ### Added
