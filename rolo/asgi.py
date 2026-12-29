@@ -200,25 +200,25 @@ class RawHTTPRequestEventStreamAdapter(RawIOBase):
         return True
 
     def readinto(self, buf: bytearray | memoryview) -> int:
-        if not self._more_body:
-            return 0
-
         # max bytes we can write into the buffer
         buf_size = len(buf)
 
         # _buffered_body holds the carry-over of what we didn't read in the last iteration
         if self._buffered_body is None:
-            # read from the underlying socket stream
-            recv_future = asyncio.run_coroutine_threadsafe(self.receive(), self.event_loop)
-            event = recv_future.result()
-            # TODO: disconnect events
-            more = event.get("more_body", False)
+            body = b""
+            # returning 0 signals EOF, so skip events with an empty body until there is data or the request ends
+            while not body:
+                if not self._more_body:
+                    return 0
+                # read from the underlying socket stream
+                recv_future = asyncio.run_coroutine_threadsafe(self.receive(), self.event_loop)
+                event = recv_future.result()
+                # TODO: disconnect events
+                # the last event of a request can carry data too
+                self._more_body = event.get("more_body", False)
+                body = event.get("body", b"")
 
-            if not more:
-                self._more_body = False
-                return 0
-
-            body = self._buffered_body = event["body"]
+            self._buffered_body = body
             pos = self._buffered_body_pos = 0
         else:
             body = self._buffered_body

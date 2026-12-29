@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import threading
@@ -12,7 +13,12 @@ import requests
 import websocket
 from werkzeug import Request, Response
 
-from rolo.asgi import ASGILifespanListener, ASGIWebSocketAdapter, WebSocketEnvironment
+from rolo.asgi import (
+    ASGILifespanListener,
+    ASGIWebSocketAdapter,
+    WebSocketEnvironment,
+    create_wsgi_input,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -274,6 +280,38 @@ def test_input_stream_readlines_with_limit(serve_asgi_adapter):
     response = requests.post(server.url, data=gen())
     assert response.ok
     assert response.text == "ok"
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param([(b"foobar", False)], id="single-event"),
+        pytest.param([(b"foo", True), (b"bar", False)], id="data-in-last-event"),
+        pytest.param([(b"foobar", True), (b"", False)], id="empty-last-event"),
+        pytest.param([(b"foo", True), (b"", True), (b"bar", False)], id="empty-event-in-between"),
+    ],
+)
+@pytest.mark.parametrize("read_size", [-1, 2])
+def test_input_stream_reads_body_of_all_events(events, read_size):
+    # ASGI servers split the body into events differently: hypercorn always ends with an empty event, whereas
+    # uvicorn sends the last chunk of the body together with more_body=False
+    queue = [
+        {"type": "http.request", "body": body, "more_body": more_body} for body, more_body in events
+    ]
+
+    async def receive():
+        return queue.pop(0)
+
+    async def read_input() -> bytes:
+        loop = asyncio.get_running_loop()
+        stream = create_wsgi_input(receive, loop)
+        chunks = []
+        while chunk := await loop.run_in_executor(None, stream.read, read_size):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    assert asyncio.run(read_input()) == b"foobar"
+    assert not queue
 
 
 def test_multipart_post(serve_asgi_adapter):
